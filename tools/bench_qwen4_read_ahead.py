@@ -31,7 +31,7 @@ def run(mode, trial):
     prefix = out/f'{mode}.{trial}'
     snapshot = Path(str(prefix)+'.pfx')
     extra = ['--no-prefill-read-ahead'] if mode=='sparse' else []
-    cmd = [a.runner,'--kernels',a.kernels,'--prompt-ids',str(a.prompt),'--prefix-cache',str(snapshot),
+    cmd = [a.runner,'--kernels',a.kernels,'--pack','packed/qwen4-35b-a3b-mlx-4bit','--prompt-ids',str(a.prompt),'--prefix-cache',str(snapshot),
            '--tokens','4','--ignore-eos','--dump-generated-ids','--profile-prefill',*extra]
     disk = Path(str(prefix)+'.disk.log')
     swap_before = sp.check_output(['/usr/sbin/sysctl','vm.swapusage'],text=True).strip()

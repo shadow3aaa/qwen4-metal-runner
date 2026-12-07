@@ -26,7 +26,7 @@ def swap():
 
 
 def run(name, pfx, restored, *options, forced=True):
-    command = [str(runner), '--prompt-ids', str(prompt), '--prefix-cache', str(pfx),
+    command = [str(runner), '--pack', 'packed/qwen4-35b-a3b-mlx-4bit', '--prompt-ids', str(prompt), '--prefix-cache', str(pfx),
                '--tokens', '17', '--ignore-eos', '--profile-decode', '--profile-prefill',
                '--dump-generated-ids', *options]
     if forced:

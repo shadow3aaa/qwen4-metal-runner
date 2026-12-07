@@ -12,7 +12,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--runner', default='build/qwen4-runner')
 parser.add_argument('--kernels', default='build/qwen4.metallib')
 args = parser.parse_args()
-runner = [args.runner, '--kernels', args.kernels]
+runner = [args.runner, '--kernels', args.kernels, '--pack', 'packed/qwen4-35b-a3b-mlx-4bit']
 out = Path(tempfile.mkdtemp(prefix='prefill-test.', dir='build'))
 print(out, flush=True)
 text = '''Describe why the sky is blue and why sunsets can be red. A photon and a sound wave do not travel the same way.

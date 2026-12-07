@@ -195,11 +195,14 @@
         gpu.barrier();
         for(U k=0;k<m.count;++k) if(mask&(1u<<k)) {
             auto& j=m.jobs[k];
-            gpu.linear(j.buffer,cachedExpertMat(j.slot,2),j.g,m.outputs+j.outputRow*H*sizeof(float),j.count);
+            auto down=cachedExpertMat(j.slot,2);
+            auto output=m.outputs+j.outputRow*H*sizeof(float);
+            if(j.count>1 && w.compactBits && gpu.multiExpertVerify) gpu.expertLinear(j.buffer,down,j.g,output,j.count);
+            else gpu.linear(j.buffer,down,j.g,output,j.count);
         }
     }
-    void fastRouted(FastMoe& m,size_t h,U n) {
-        fastExperts(m,(~0u>>(32-m.count))^m.hits);
+    void fastRouted(FastMoe& m,size_t h,U n,U remaining) {
+        fastExperts(m,remaining);
         gpu.barrier();
         gpu.point(Metal::ReduceInject,n*H,{gpu.buf(m.outputs),gpu.buf(m.weights),gpu.buf(m.shared),gpu.buf(m.sharedLogit),gpu.buf(h),gpu.buf(m.rows),gpu.buf(m.scale)});
         gpu.barrier();
@@ -220,25 +223,35 @@
             gpu.begin(); auto h=gpu.put(emb), pleInput=gpu.put(pleEmb);
             size_t snapshot=trace?gpu.reserve(R):0;
             FastMoe previous{};
-            id<MTLCommandBuffer> shared=nil;
-            ExpertCache::Read read;
+            id<MTLCommandBuffer> shared=nil,early=nil;
+            ExpertCache::Reads reads;
             auto waitForRoute=[&] {
                 auto cb=gpu.submit(); gpu.waitFast(cb);
                 double afterIO=0;
-                if(read) {
-                    read->verify();
-                    afterIO=read->end;
-                    if(gpu.profile) gpu.timeline.io.push_back({read->start,read->end});
-                    ioSeconds+=read->end-read->start;
-                    read.reset();
+                if(reads.tail) {
+                    reads.tail->verify();
+                    if(reads.early) reads.early->verify();
+                    afterIO=reads.tail->end;
+                    double start=reads.tail->start,end=afterIO;
+                    if(reads.early) { start=std::min(start,reads.early->start); end=std::max(end,reads.early->end); }
+                    if(gpu.profile) gpu.timeline.io.push_back({start,end});
+                    ioSeconds+=end-start;
                 }
                 if(shared) gpu.collect(shared);
+                if(early) gpu.collect(early,reads.early->end);
+                reads={}; early=nil;
                 shared=nil;
                 return gpu.collect(cb,afterIO);
             };
             auto beginRouted=[&] {
-                gpu.begin(false,read?cache->event:nil,read?read->value:0);
-                fastRouted(previous,h,n);
+                U mask=(~0u>>(32-previous.count))^previous.hits;
+                if(reads.early) {
+                    gpu.begin(false,reads.early->ready,reads.early->value);
+                    fastExperts(previous,reads.early->mask);
+                    early=gpu.submit(); mask^=reads.early->mask;
+                }
+                gpu.begin(false,reads.tail?reads.tail->ready:nil,reads.tail?reads.tail->value:0);
+                fastRouted(previous,h,n,mask);
             };
             try {
                 for(U l=0;l<L;++l) {
@@ -301,8 +314,8 @@
                     fastShared(previous,p+"mlp.",n);
                     fastExperts(previous,previous.hits); shared=gpu.submit();
                     if(cached) {
-                        read=cache->load(l,plan,requests);
-                        expertBytes+=plan.count*STRIDE; expertHits+=previous.count-plan.count;
+                        reads=cache->load(l,plan,requests);
+                        expertBytes+=plan.count*w.expertStride; expertHits+=previous.count-plan.count;
                     } else {
                         auto readStart=Clock::now(); double t=gpu.profile?metalClock():0;
                         auto dst=static_cast<char*>(staging.contents);
@@ -311,8 +324,8 @@
                         if(n==1) std::sort(order.begin(),order.begin()+K,[&](U a,U b){return unique[a]<unique[b];});
                         for(U i=0;i<requests.size();++i) {
                             U k=order[i];
-                            w.experts.read((l*E+requests[k])*STRIDE,dst+k*STRIDE,STRIDE);
-                            expertBytes+=STRIDE;
+                            w.experts.read((l*E+requests[k])*w.expertStride,dst+k*w.expertStride,w.expertStride);
+                            expertBytes+=w.expertStride;
                         }
                         if(gpu.profile) gpu.timeline.io.push_back({t,metalClock()});
                         ioSeconds+=elapsed(readStart);
@@ -360,7 +373,9 @@
                 // In particular a failed pread must not let GPU work outlive
                 // the no-copy resident mapping on the exception path.
                 if(shared) [shared waitUntilCompleted];
-                if(read) read->join();
+                if(reads.early) reads.early->join();
+                if(reads.tail) reads.tail->join();
+                if(early) [early waitUntilCompleted];
                 throw;
             }
         }

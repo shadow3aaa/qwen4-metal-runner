@@ -18,8 +18,21 @@ template<uint B>
 inline uint code(const device uint* w, uint i) {
     const uint b = i * B, word = b >> 5, shift = b & 31;
     uint x = w[word] >> shift;
-    if (B == 5 && shift > 27) x |= w[word + 1] << (32 - shift);
+    if ((B == 3 || B == 5) && shift > 32-B) x |= w[word + 1] << (32 - shift);
     return x & ((1u << B) - 1);
+}
+
+template<uint B,typename T,typename X>
+inline T symmetric_dot(const device uint* w,const device ushort* s,X x,uint n,uint lane) {
+    constexpr float center=float((1u<<B)-1)*0.5f;
+    T total=0;
+    for(uint i=lane*16;i<n;i+=512) {
+        T part=0;
+        #pragma clang loop unroll(full)
+        for(uint j=0;j<16;++j) part=fma(T(float(code<B>(w,i+j))-center),x[i+j],part);
+        total=fma(T(bf(s[i/64])),part,total);
+    }
+    return total;
 }
 
 template<uint B,typename T,typename X>
@@ -135,7 +148,12 @@ inline void prompt_gemm_tile(const device uint* w,const device ushort* s,const d
         for(uint i=tid;i<32*32;i+=128) {
             uint row=row0+i/32, d=k+i%32;
             uint group=row*(p.in/64)+d/64;
-            float weight=row<p.out?fma(float(code<Bits>(w+row*(p.in*Bits/32),d)),bf(s[group]),bf(b[group])):0.f;
+            float weight=0.f;
+            if(row<p.out) {
+                float q=float(code<Bits>(w+row*(p.in*Bits/32),d));
+                if(Bits==2 || Bits==3) weight=(q-float((1u<<Bits)-1)*0.5f)*bf(s[group]);
+                else weight=fma(q,bf(s[group]),bf(b[group]));
+            }
             a[i]=half(weight);
             rem[i]=half(weight-float(a[i]));
             uint t=tok0+i%32;
@@ -185,6 +203,8 @@ kernel void prompt_gemm_half(const device uint* w [[buffer(0)]], const device us
     uint tid=threadPos.x;
     if(p.bits==8) prompt_gemm_tile<8>(w,s,b,x,y,p,tile,tid,lane,sg,a,v,rem);
     else if(p.bits==4) prompt_gemm_tile<4>(w,s,b,x,y,p,tile,tid,lane,sg,a,v,rem);
+    else if(p.bits==3) prompt_gemm_tile<3>(w,s,b,x,y,p,tile,tid,lane,sg,a,v,rem);
+    else if(p.bits==2) prompt_gemm_tile<2>(w,s,b,x,y,p,tile,tid,lane,sg,a,v,rem);
     else prompt_gemm_tile<5>(w,s,b,x,y,p,tile,tid,lane,sg,a,v,rem);
 }
 
@@ -206,6 +226,8 @@ kernel void linear(const device uint* w [[buffer(0)]], const device ushort* s [[
         w += row * (p.in * p.bits / 32); s += row * (p.in / 64); b += row * (p.in / 64);
         if (p.bits == 4) v = dot<4>(w, s, b, x, p.in, lane);
         else if (p.bits == 5) v = dot<5>(w, s, b, x, p.in, lane);
+        else if (p.bits == 3) v = symmetric_dot<3,float>(w,s,x,p.in,lane);
+        else if (p.bits == 2) v = symmetric_dot<2,float>(w,s,x,p.in,lane);
         else if (p.tokens > 1) v = wide8(w, s, b, x, p.in, lane);
         else v = dot<8>(w, s, b, x, p.in, lane);
     }
@@ -238,7 +260,11 @@ kernel void linear_expert4(const device uint* w [[buffer(0)]], const device usho
     uint count=min(4u,p.tokens-tok);
     w+=row*(p.in*p.bits/32); s+=row*(p.in/64); b+=row*(p.in/64);
     ExpertColumns input{x+tok*p.in,p.in,count};
-    float4 z=p.bits==4?affine_dot<4,float4>(w,s,b,input,p.in,lane):affine_dot<5,float4>(w,s,b,input,p.in,lane);
+    float4 z;
+    if(p.bits==3) z=symmetric_dot<3,float4>(w,s,input,p.in,lane);
+    else if(p.bits==2) z=symmetric_dot<2,float4>(w,s,input,p.in,lane);
+    else if(p.bits==4) z=affine_dot<4,float4>(w,s,b,input,p.in,lane);
+    else z=affine_dot<5,float4>(w,s,b,input,p.in,lane);
     z=float4(simd_sum(z.x),simd_sum(z.y),simd_sum(z.z),simd_sum(z.w));
     if(!lane) for(uint t=0;t<count;++t) y[(tok+t)*p.out+row]=bfround(z[t]);
 }
@@ -311,6 +337,45 @@ kernel void swiglu(device float* gate [[buffer(0)]], const device float* up [[bu
 
 // Qwen routed gate and up matrices are both 512 x 2048, affine 4-bit.
 // Preserve the affine dot's four-value grouping and every BF16 boundary.
+kernel void expert_gate_up_compact(const device uint* gate [[buffer(0)]], const device ushort* gs [[buffer(1)]],
+                                   const device uint* up [[buffer(2)]], const device ushort* us [[buffer(3)]],
+                                   const device float* x [[buffer(4)]], device float* out [[buffer(5)]],
+                                   constant uint& bits [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],
+                                   uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint row=tile.x*4+sg;
+    const uint words=2048*bits/32;
+    gate+=row*words; up+=row*words; gs+=row*32; us+=row*32;
+    x+=tile.y*2048;
+    float g=bits==3?symmetric_dot<3,float>(gate,gs,x,2048,lane):symmetric_dot<2,float>(gate,gs,x,2048,lane);
+    float u=bits==3?symmetric_dot<3,float>(up,us,x,2048,lane):symmetric_dot<2,float>(up,us,x,2048,lane);
+    g=bfround(simd_sum(g)); u=bfround(simd_sum(u));
+    if(!lane) {
+        float y0=bfround(1.0f / bfround(1.0f + bfround(precise::exp(abs(g)))));
+        float a=bfround(g * (g < 0 ? y0 : bfround(1.0f - y0)));
+        out[tile.y*512+row]=bfround(a*u);
+    }
+}
+
+kernel void expert_gate_up_compact4(const device uint* gate [[buffer(0)]], const device ushort* gs [[buffer(1)]],
+                                    const device uint* up [[buffer(2)]], const device ushort* us [[buffer(3)]],
+                                    const device float* x [[buffer(4)]], device float* out [[buffer(5)]],
+                                    constant uint2& dims [[buffer(6)]], uint tile [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint row=tile*4+sg, bits=dims.x, n=dims.y, words=2048*bits/32;
+    gate+=row*words; up+=row*words; gs+=row*32; us+=row*32;
+    ExpertColumns input{x,2048,n};
+    float4 g=bits==3?symmetric_dot<3,float4>(gate,gs,input,2048,lane):symmetric_dot<2,float4>(gate,gs,input,2048,lane);
+    float4 u=bits==3?symmetric_dot<3,float4>(up,us,input,2048,lane):symmetric_dot<2,float4>(up,us,input,2048,lane);
+    for(uint t=0;t<n;++t) {
+        float gt=bfround(simd_sum(g[t])), ut=bfround(simd_sum(u[t]));
+        if(!lane) {
+            float y0=bfround(1.0f / bfround(1.0f + bfround(precise::exp(abs(gt)))));
+            float a=bfround(gt * (gt < 0 ? y0 : bfround(1.0f - y0)));
+            out[t*512+row]=bfround(a*ut);
+        }
+    }
+}
+
 kernel void expert_gate_up(const device ushort* gate [[buffer(0)]], const device ushort* gs [[buffer(1)]],
                            const device ushort* gb [[buffer(2)]], const device ushort* up [[buffer(3)]],
                            const device ushort* us [[buffer(4)]], const device ushort* ub [[buffer(5)]],

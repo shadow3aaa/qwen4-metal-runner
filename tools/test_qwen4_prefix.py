@@ -19,7 +19,7 @@ extended.write_text(json.dumps(tokens[:48]))
 
 
 def run(name, ids, snapshot, restored, extra=(), hints=False):
-    cmd = [runner, '--kernels', kernels, '--no-prefill-half', '--fp32-kv',
+    cmd = [runner, '--kernels', kernels, '--pack', 'packed/qwen4-35b-a3b-mlx-4bit', '--no-prefill-half', '--fp32-kv',
            *([] if hints else ['--no-prefix-expert-hints']),
            '--prompt-ids', str(ids), '--prefix-cache', str(snapshot),
            '--tokens', '6', '--ignore-eos', '--dump-generated-ids', *extra]

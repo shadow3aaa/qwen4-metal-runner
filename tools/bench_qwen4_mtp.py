@@ -36,7 +36,7 @@ def main():
     results={}
     for trial in range(a.repeat):
         for name,bits,width,mb in cases[::(-1 if trial%2 else 1)]:
-            cmd=[a.runner,'--kernels',a.kernels,'--prompt',PROMPTS[a.prompt],'--tokens',str(a.tokens),'--ignore-eos',
+            cmd=[a.runner,'--kernels',a.kernels,'--pack','packed/qwen4-35b-a3b-mlx-4bit','--prompt',PROMPTS[a.prompt],'--tokens',str(a.tokens),'--ignore-eos',
                  '--profile-decode','--dump-generated-ids','--expert-cache-mb',str(mb)]
             if bits:
                 cmd+=['--mtp',f'packed/qwen4-mtp-q{bits}-affine','--mtp-draft',str(width-1)]

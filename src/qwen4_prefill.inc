@@ -12,6 +12,8 @@
     std::future<ExpertCache::WarmResult> prefixWarm;
     U seedEntries=0;
     U seedPerLayer=E;
+    bool directSeed=false;
+    U seedDirectEntries=0;
     double seedSeconds=0;
 
     void accountPrefillRead(const PrefillRead& r) {
@@ -19,7 +21,7 @@
         prefillStream.syscalls.add(r.stats);
         double seconds=r.time.end-r.time.start;
         prefillStream.readSeconds+=seconds; ioSeconds+=seconds;
-        expertBytes+=size_t(r.experts)*STRIDE;
+        expertBytes+=size_t(r.experts)*w.expertStride;
     }
 
     std::future<PrefillRead> readPrefillLayer(U layer) {
@@ -27,7 +29,7 @@
         return std::async(std::launch::async,[this,layer,bank] {
             @autoreleasepool {
                 PrefillRead r{{metalClock(),0},E,1,{}};
-                w.experts.read(size_t(layer)*E*STRIDE,bank.contents,size_t(E)*STRIDE,&r.stats);
+                w.experts.read(size_t(layer)*E*w.expertStride,bank.contents,size_t(E)*w.expertStride,&r.stats);
                 r.time.end=metalClock();
                 return r;
             }
@@ -64,26 +66,53 @@
         gpu.promptLinear(ss.buf,ss.mat,input,share,n);
         gpu.barrier(); gpu.swiglu(g,u,n*512); gpu.barrier();
         gpu.promptLinear(sd.buf,sd.mat,g,shared,n);
+        std::vector<uint16_t> ranked;
+        std::array<U,E> slots{};
+        ExpertCache::DirectSeed admission;
+        if((seed || capture) && cache) {
+            double start=metalClock(); std::array<U,E> tail{},total{};
+            slots.fill(E);
+            for(U j=0;j<active.size();++j) {
+                U id=active[j].id; total[id]=active[j].count; slots[id]=ahead?id:j;
+                ranked.push_back(uint16_t(id));
+            }
+            for(U t=n-std::min(n,128u);t<n;++t) for(U k=0;k<K;++k) ++tail[ids[t*K+k]];
+            std::sort(ranked.begin(),ranked.end(),[&](U a,U b) {
+                if(tail[a]!=tail[b]) return tail[a]>tail[b];
+                if(total[a]!=total[b]) return total[a]>total[b];
+                return a<b;
+            });
+            if(capture) prefixHints[layer].assign(ranked.begin(),ranked.begin()+std::min<size_t>(cache->capacity(layer),ranked.size()));
+            if(seed) {
+                ranked.resize(std::min<size_t>(seedPerLayer,ranked.size()));
+                if(directSeed) admission=cache->planSeed(layer,ranked);
+                seedSeconds+=metalClock()-start;
+            }
+        }
+        auto isAdmitted=[&](U j) { return admission.slots[active[j].id]>=0; };
+        auto slot=[&](U j) -> U { return ahead?active[j].id:isAdmitted(j)?U(admission.slots[active[j].id]):j; };
+        auto weightBuffer=[&](U j) { return isAdmitted(j)?admission.buffer:prefillBanks[ahead?layer%2:0]; };
         auto read=[&](U first) {
             return std::async(std::launch::async,[&,first] {
                 U end=U(active.size());
                 PrefillRead r{{metalClock(),0},end,0,{}};
-                auto dst=static_cast<char*>(prefillBanks[0].contents);
-                // Compact the ordered active set into a full-layer staging bank.
+                // Adjacent experts coalesce only if their final buffer and
+                // slots are contiguous. Every requested expert is read once.
                 for(U i=first;i<end;) {
                     U k=i+1;
-                    while(k<end && active[k].id==active[k-1].id+1) ++k;
-                    w.experts.read((layer*E+active[i].id)*STRIDE,dst+(i-first)*STRIDE,(k-i)*STRIDE,&r.stats);
+                    while(k<end && active[k].id==active[k-1].id+1 && isAdmitted(k)==isAdmitted(i) && slot(k)==slot(k-1)+1) ++k;
+                    auto dst=static_cast<char*>(weightBuffer(i).contents);
+                    w.experts.read((layer*E+active[i].id)*w.expertStride,dst+slot(i)*w.expertStride,(k-i)*w.expertStride,&r.stats);
                     ++r.extents; i=k;
                 }
                 r.time.end=metalClock();
                 return r;
             });
         };
-        auto encode=[&](id<MTLBuffer> buf,U end) {
-            auto slot=[&](U j) { return ahead?active[j].id:j; };
+        auto encode=[&](U end) {
             for(U j=0;j<end;++j) {
                 auto a=active[j]; U s=slot(j);
+                auto buf=weightBuffer(j);
                 auto off=a.first*512*sizeof(float);
                 auto in=packed+a.first*H*sizeof(float);
                 if(a.count==1) gpu.expertGateUp(buf,cachedExpertMat(s,0),cachedExpertMat(s,1),in,gates+off,1);
@@ -100,7 +129,7 @@
             gpu.barrier();
             for(U j=0;j<end;++j) {
                 auto a=active[j];
-                gpu.expertLinear(buf,cachedExpertMat(slot(j),2),gates+a.first*512*sizeof(float),routed+a.first*H*sizeof(float),a.count);
+                gpu.expertLinear(weightBuffer(j),cachedExpertMat(slot(j),2),gates+a.first*512*sizeof(float),routed+a.first*H*sizeof(float),a.count);
             }
         };
         auto pending=ahead?std::future<PrefillRead>{}:read(0);
@@ -117,13 +146,13 @@
                 prefillStream.aheadGateWait+=gate;
                 if(gpu.profile) {
                     ahead->reads.push_back(r.time);
-                    std::cerr<<"prefill_read_ahead layer="<<layer<<" pos="<<pos<<" bytes="<<E*STRIDE
+                    std::cerr<<"prefill_read_ahead layer="<<layer<<" pos="<<pos<<" bytes="<<E*w.expertStride
                              <<" pread_calls="<<r.stats.calls<<" max_return_bytes="<<r.stats.maxReturned
                              <<" read_s="<<r.time.end-r.time.start<<" gate_wait_s="<<gate<<'\n';
                 }
             } else accountPrefillRead(pending.get());
             gpu.begin(false);
-            encode(prefillBanks[ahead?layer%2:0],U(active.size()));
+            encode(U(active.size()));
             gpu.barrier();
             gpu.point(Metal::ReduceInject,n*H,{gpu.buf(routed),gpu.buf(probabilities),gpu.buf(shared),gpu.buf(share),gpu.buf(h),gpu.buf(indices),gpu.buf(scale)});
             auto cb=gpu.submit(); gpu.waitFast(cb);
@@ -134,28 +163,15 @@
             if(sharedCommand) [sharedCommand waitUntilCompleted];
             throw;
         }
-        if((seed || capture) && cache) {
+        if(seed && cache) {
             const double start=metalClock();
-            std::array<U,E> tail{}, total{}, slots;
-            slots.fill(E);
-            for(U j=0;j<active.size();++j) {
-                U id=active[j].id;
-                total[id]=active[j].count; slots[id]=ahead?id:j;
+            if(directSeed) {
+                cache->commitSeed(layer,admission);
+                seedEntries+=admission.count; seedDirectEntries+=admission.count;
+            } else {
+                seedEntries+=cache->seed(layer,ranked,prefillBanks[ahead?layer%2:0].contents,slots);
             }
-            for(U t=n-std::min(n,128u);t<n;++t) for(U k=0;k<K;++k) ++tail[ids[t*K+k]];
-            std::vector<uint16_t> ranked;
-            for(auto a:active) ranked.push_back(uint16_t(a.id));
-            std::sort(ranked.begin(),ranked.end(),[&](U a,U b) {
-                if(tail[a]!=tail[b]) return tail[a]>tail[b];
-                if(total[a]!=total[b]) return total[a]>total[b];
-                return a<b;
-            });
-            if(capture) prefixHints[layer].assign(ranked.begin(),ranked.begin()+std::min<size_t>(cache->capacity(layer),ranked.size()));
-            if(seed) {
-                seedEntries+=cache->seed(layer,std::span<const uint16_t>(ranked).first(std::min<size_t>(seedPerLayer,ranked.size())),
-                                         prefillBanks[ahead?layer%2:0].contents,slots);
-                seedSeconds+=metalClock()-start;
-            }
+            seedSeconds+=metalClock()-start;
         }
         if(gpu.profile) std::cerr<<"prefill_layer layer="<<layer<<" pos="<<pos<<" tokens="<<n
                                  <<" unique_experts="<<active.size()<<" expert_reads="<<prefillStream.experts-before<<'\n';
@@ -212,10 +228,10 @@
         const size_t first=pos;
         U n=U(ids.size());
         PrefillAhead ahead;
-        const bool full=usePrefillReadAhead(prefillReadPolicy,n);
-        if(!prefillBanks[0]) prefillBanks[0]=gpu.buffer(E*STRIDE);
+        const bool full=!(seed && directSeed) && usePrefillReadAhead(prefillReadPolicy,n);
+        if(!prefillBanks[0]) prefillBanks[0]=gpu.buffer(E*w.expertStride);
         if(full) {
-            if(!prefillBanks[1]) prefillBanks[1]=gpu.buffer(E*STRIDE);
+            if(!prefillBanks[1]) prefillBanks[1]=gpu.buffer(E*w.expertStride);
             ahead.pending=readPrefillLayer(0);
             gpu.capturePrefillGpu=gpu.profile;
             gpu.prefillGpu.clear();

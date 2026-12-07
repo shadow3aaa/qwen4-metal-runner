@@ -17,7 +17,7 @@ def fields(line):
 
 
 def run(tag, prompt, steps, *options):
-    cmd = [str(runner), '--prompt-ids', str(prompt), '--tokens', str(steps+1), '--ignore-eos',
+    cmd = [str(runner), '--pack', 'packed/qwen4-35b-a3b-mlx-4bit', '--prompt-ids', str(prompt), '--tokens', str(steps+1), '--ignore-eos',
            '--dump-generated-ids', '--profile-prefill', '--profile-decode', *options]
     swap = lambda: sp.check_output(['/usr/sbin/sysctl', '-n', 'vm.swapusage'], text=True).strip()
     before = swap()

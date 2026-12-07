@@ -13,10 +13,10 @@ check_prompt() {
   for mode in plain mtp; do
     log="$out/$name.$mode.log"
     if [ "$mode" = mtp ]; then
-      "$runner" --kernels "$kernels" --prompt "$prompt" --mtp "$mtp" \
+      "$runner" --kernels "$kernels" --pack packed/qwen4-35b-a3b-mlx-4bit --prompt "$prompt" --mtp "$mtp" \
         --profile-decode --dump-generated-ids "$@" >"$out/$name.$mode.txt" 2>"$log" || { cat "$log"; return 1; }
     else
-      "$runner" --kernels "$kernels" --prompt "$prompt" \
+      "$runner" --kernels "$kernels" --pack packed/qwen4-35b-a3b-mlx-4bit --prompt "$prompt" \
         --profile-decode --dump-generated-ids "$@" >"$out/$name.$mode.txt" 2>"$log" || { cat "$log"; return 1; }
     fi
     grep '^generated_ids:' "$log" >"$out/$name.$mode.ids"

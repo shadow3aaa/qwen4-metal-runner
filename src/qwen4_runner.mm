@@ -21,6 +21,7 @@
 #include <unordered_map>
 #include <vector>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -182,6 +183,8 @@ public:
     std::vector<Interval> prefillGpu;
     bool fastTiming=false;
     size_t scratchSize=64u<<20;
+    id<MTLComputePipelineState> compactGateUpP,compactGateUp4P;
+    bool multiExpertVerify=true;
     Metal(const fs::path& path) {
         dev=MTLCreateSystemDefaultDevice(); check(dev!=nil,"no Metal GPU");
         queue=[dev newCommandQueue]; NSError* err=nil;
@@ -203,6 +206,9 @@ public:
         deltaQKNormP=pipe(@"delta_qk_norm");
         verifyLinearP=pipe(@"linear_verify4"); verifyDeltaP=pipe(@"delta_verify");
         expertLinearP=pipe(@"linear_expert4");
+        // Old metallibs may still run the original affine pack.
+        if([lib newFunctionWithName:@"expert_gate_up_compact"]) compactGateUpP=pipe(@"expert_gate_up_compact");
+        if([lib newFunctionWithName:@"expert_gate_up_compact4"]) compactGateUp4P=pipe(@"expert_gate_up_compact4");
         promptGemmP=pipe(@"prompt_gemm_half");
         const std::array<NSString*,FastCount> names={@"decode_mix_low",@"decode_mix_out",
              @"decode_conv",@"decode_gates",@"decode_ple_value",@"decode_ple_add",@"decode_top8",@"decode_cache",@"decode_copy",
@@ -332,9 +338,12 @@ public:
         [enc dispatchThreadgroups:MTLSizeMake((m.out+3)/4,(n+3)/4,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
     }
     void linear(id<MTLBuffer> weights, const Mat& m,size_t x,size_t y,U tokens,bool round=true) {
-        check(m.bits==0 || ((m.bits==8 || m.bits==4) && m.in%256==0) || (m.bits==5 && m.in%512==0),
+        check(m.bits==0 || ((m.bits==8 || m.bits==4) && m.in%256==0) || (((m.bits>=2 && m.bits<=3) || m.bits==5) && m.in%512==0),
               "unsupported affine geometry");
-        bool verify=verifyBatch && tokens>1 && m.bits!=4 && m.bits!=5;
+        if(verifyBatch && tokens>1 && round && m.bits==4 && m.out==VOCAB) {
+            expertLinear(weights,m,x,y,tokens); return;
+        }
+        bool verify=verifyBatch && tokens>1 && (m.bits==0 || m.bits==8);
         if(!m.bits && tokens>1 && !verify) {
             check(m.in==2048 && m.out==256,"unexpected router geometry");
             [enc setComputePipelineState:routerP];
@@ -353,6 +362,18 @@ public:
     }
     void barrier() { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
     void expertGateUp(id<MTLBuffer> weights,const Mat& g,const Mat& u,size_t x,size_t y,U n) {
+        if(g.bits==2 || g.bits==3) {
+            check(compactGateUpP!=nil,"compact experts require a rebuilt Metal library");
+            if(n>1 && n<=VerifyWidth && multiExpertVerify && compactGateUp4P) {
+                U dims[]={g.bits,n};
+                dispatch(compactGateUp4P,{{weights,g.w},{weights,g.s},{weights,u.w},{weights,u.s},buf(x),buf(y)},
+                         MTLSizeMake(512/4,1,1),MTLSizeMake(128,1,1),dims);
+                return;
+            }
+            dispatch(compactGateUpP,{{weights,g.w},{weights,g.s},{weights,u.w},{weights,u.s},buf(x),buf(y)},
+                     MTLSizeMake(512/4,n,1),MTLSizeMake(128,1,1),{&g.bits,1});
+            return;
+        }
         dispatch(fastP[ExpertGateUp],{{weights,g.w},{weights,g.s},{weights,g.b},{weights,u.w},{weights,u.s},{weights,u.b},buf(x),buf(y)},
                  MTLSizeMake(512/4,n,1),MTLSizeMake(128,1,1));
     }
@@ -435,8 +456,11 @@ class Weights {
     size_t window;
     NSDictionary* tensors;
     NSDictionary* expertFields;
+    std::unique_ptr<File> detachedEmbedding;
 public:
     File experts, engram;
+    size_t expertStride=STRIDE;
+    U compactBits=0;
     std::array<size_t,16> tableBase{}, tableRows{};
     struct Projection { id<MTLBuffer> buf; Mat mat; };
     Weights(const fs::path& path,Metal& gpu):layout(json(path/"layout.json")),
@@ -445,9 +469,22 @@ public:
         experts(path/"experts.bin",[layout[@"experts"][@"size"] unsignedLongLongValue]),
         engram(path/"engram.bin",[layout[@"engram"][@"size"] unsignedLongLongValue]) {
         check([layout[@"format"] isEqualToString:@"qwen4-runner-pack-v1"] && [layout[@"text_only"] boolValue],"wrong pack format");
-        check([layout[@"experts"][@"stride"] unsignedLongLongValue]==STRIDE,"wrong expert stride");
+        NSDictionary* em=layout[@"experts"];
+        expertStride=[em[@"stride"] unsignedLongLongValue];
+        if(em[@"format"]) {
+            compactBits=[em[@"bits"] unsignedIntValue];
+            check([em[@"format"] isEqualToString:@"symmetric-midrise-g64-v1"] && (compactBits==2 || compactBits==3),"unknown expert format");
+        }
+        size_t expected=compactBits?size_t(3)*H*512*(4*compactBits+1)/32:STRIDE;
+        check(expertStride==expected && expertStride%PAGE==0 && [em[@"size"] unsignedLongLongValue]==L*E*expertStride,"wrong expert stride or size");
         check([layout[@"engram"][@"row_stride"] intValue]==72,"wrong PLE stride");
         tensors=layout[@"resident"][@"tensors"]; expertFields=layout[@"experts"][@"fields"];
+        if(NSDictionary* embed=layout[@"embedding"]) {
+            check([embed[@"file"] isEqualToString:@"embedding.bin"] && [embed[@"format"] isEqualToString:@"affine8-g64-row-v1"] &&
+                  [embed[@"stride"] unsignedLongLongValue]==H+H/16 && [embed[@"size"] unsignedLongLongValue]==VOCAB*(H+H/16),
+                  "wrong detached embedding layout");
+            detachedEmbedding=std::make_unique<File>(path/"embedding.bin",VOCAB*(H+H/16));
+        }
         // The 0.51 GB LM head and embedding are the largest tensors. Overlapping
         // virtual views alias the same pages, so even a matrix crossing a window is not copied.
         window=std::min(size_t(1)<<30,(gpu.maxBuffer()/2/PAGE)*PAGE);
@@ -471,6 +508,13 @@ public:
         return {buffers[lo/window],{w-base,s-base,b-base,bits?in*32/bits:in,out,bits}};
     }
     Mat expert(const std::string& name,size_t base,U in,U out,U bits) const {
+        if(compactBits) {
+            size_t n=size_t(in)*out, weight=n*compactBits/8, scales=n/32;
+            U index=name=="gate_proj"?0:name=="up_proj"?1:2;
+            size_t offset=(weight+scales)*index;
+            check(offset+weight+scales<=expertStride && base==0,"bad compact expert offset");
+            return {offset,offset+weight,offset+weight,in,out,compactBits};
+        }
         auto get=[&](const char* f){ return base+offset(expertFields[ns(name+f)]); };
         return {get(".weight"),get(".scales"),get(".biases"),in,out,bits};
     }
@@ -481,15 +525,23 @@ public:
         V result(count); std::transform(p,p+count,result.begin(),b16); return result;
     }
     V embedding(std::span<const int32_t> ids) const {
-        auto w=reinterpret_cast<const uint8_t*>(image.data+offs("model.embed_tokens.weight"));
-        auto s=reinterpret_cast<const uint16_t*>(image.data+offs("model.embed_tokens.scales"));
-        auto b=reinterpret_cast<const uint16_t*>(image.data+offs("model.embed_tokens.biases"));
+        const auto w=detachedEmbedding?nullptr:reinterpret_cast<const uint8_t*>(image.data+offs("model.embed_tokens.weight"));
+        const auto s=detachedEmbedding?nullptr:reinterpret_cast<const uint16_t*>(image.data+offs("model.embed_tokens.scales"));
+        const auto b=detachedEmbedding?nullptr:reinterpret_cast<const uint16_t*>(image.data+offs("model.embed_tokens.biases"));
+        alignas(uint16_t) std::array<uint8_t,H+H/16> buf;
         V vec(ids.size()*R);
         for (size_t j=0;j<ids.size();++j) {
             size_t t=ids[j]; check(t<VOCAB,"invalid token ID");
+            const uint8_t* row;
+            const uint16_t *scale,*bias;
+            if(detachedEmbedding) {
+                detachedEmbedding->read(t*buf.size(),buf.data(),buf.size());
+                row=buf.data(); scale=reinterpret_cast<const uint16_t*>(row+H); bias=scale+H/64;
+            } else {
+                row=w+t*H; scale=s+t*(H/64); bias=b+t*(H/64);
+            }
             for (U i=0;i<H;++i) {
-                size_t g=t*(H/64)+i/64, q=t*H+i;
-                float v=bf(std::fma(float(w[q]),b16(s[g]),b16(b[g])));
+                float v=bf(std::fma(float(row[i]),b16(scale[i/64]),b16(bias[i/64])));
                 for (U a=0;a<4;++a) vec[j*R+a*H+i]=v;
             }
         }
@@ -573,7 +625,7 @@ class Runner {
     U verifyWidth=0, verifyPrevious=0, checkpointRows=0;
 
     Mat cachedExpertMat(U slot,U projection) const {
-        Mat m=expertMat[projection]; size_t off=slot*STRIDE;
+        Mat m=expertMat[projection]; size_t off=slot*w.expertStride;
         m.w+=off; m.s+=off; m.b+=off; return m;
     }
 
@@ -746,8 +798,8 @@ class Runner {
         } else {
             // Prompt experts never enter or age the decode LRU, including tails.
             for(const auto& [id,list]:jobs) {
-                w.experts.read((layer*E+id)*STRIDE,static_cast<char*>(staging.contents)+i++*STRIDE,STRIDE);
-                expertBytes+=STRIDE;
+                w.experts.read((layer*E+id)*w.expertStride,static_cast<char*>(staging.contents)+i++*w.expertStride,w.expertStride);
+                expertBytes+=w.expertStride;
             }
         }
         ioSeconds+=elapsed(tm);
@@ -851,7 +903,8 @@ class Runner {
                  <<" max_pread_return_bytes="<<prefillStream.syscalls.maxReturned
                  <<" prefetched_layers="<<prefillStream.aheadLayers<<" prefetch_gpu_overlap_s="<<prefillStream.aheadOverlap
                  <<" prefetch_gate_wait_s="<<prefillStream.aheadGateWait
-                 <<" seed_entries="<<seedEntries<<" seed_copy_bytes="<<uint64_t(seedEntries)*STRIDE<<" seed_s="<<seedSeconds;
+                 <<" seed_entries="<<seedEntries<<" seed_copy_bytes="<<uint64_t(seedEntries-seedDirectEntries)*w.expertStride
+                 <<" seed_direct_entries="<<seedDirectEntries<<" seed_s="<<seedSeconds;
     }
     void setPrefillReadPolicy(PrefillReadPolicy policy) { prefillReadPolicy=policy; }
     void setPromptHalf(bool dense,bool experts) { gpu.promptHalfDense=dense; gpu.promptHalfExperts=experts; }
@@ -863,8 +916,28 @@ class Runner {
     }
     std::pair<uint64_t,uint64_t> promptHalfCalls() const { return {gpu.halfDenseCalls,gpu.halfExpertCalls}; }
     void finishPrefill() { prefillBanks={}; }
-    void enableExpertCache(U mb,bool globalPolicy=false) { if(mb) cache=std::make_unique<ExpertCache>(gpu,w.experts,mb,globalPolicy); }
+    void resetRequest() {
+        check(!mtp && !verifyWidth && !prefixWarm.valid(),"cannot reset active draft or prewarm");
+        finishPrefill();
+        attentionState={}; trunkHidden.clear();
+        pos=0; prev=older=EOS;
+        memset(pleHistory.contents,0,pleHistory.length);
+        for(U l=0;l<L;++l) if(deltaState[l]) {
+            memset(deltaState[l].contents,0,deltaState[l].length);
+            memset(convHist[l].contents,0,convHist[l].length);
+        }
+    }
+    void enableExpertCache(U mb,bool globalPolicy=false) { if(mb) cache=std::make_unique<ExpertCache>(gpu,w.experts,mb,globalPolicy,w.expertStride); }
+    size_t expertStride() const { return w.expertStride; }
+    void preloadExperts() {
+        check(cache && w.compactBits,"preload requires the compact expert pack and a cache");
+        auto start=Clock::now(); cache->preloadAll();
+        std::cerr<<"expert_preload bytes="<<cache->bytes<<" elapsed_s="<<elapsed(start)<<'\n';
+    }
     void setSeedPerLayer(U n) { seedPerLayer=n; }
+    void setDirectSeed(bool on) { directSeed=on; }
+    void setMultiExpertVerify(bool on) { gpu.multiExpertVerify=on; }
+    void setExpertIO(U n,bool split) { if(cache) cache->setIO(n,split); }
     uint64_t cacheBytes() const { return cache?cache->bytes:0; }
     std::pair<U,uint64_t> expertCacheState() const { return cache?cache->state():std::pair<U,uint64_t>{}; }
     U prefillSeedEntries() const { return seedEntries; }
@@ -931,7 +1004,7 @@ class Runner {
         V h(trunkHidden.end()-R,trunkHidden.end());
         return lin("lm_head",mixer("model.hyper_connection_mixer",h,1,false).first,1);
     }
-    Runner(const fs::path& pack,const fs::path& kernels,size_t ctx):gpu(kernels),w(pack,gpu),staging(gpu.buffer(BS*K*STRIDE)),context(ctx) {
+    Runner(const fs::path& pack,const fs::path& kernels,size_t ctx):gpu(kernels),w(pack,gpu),staging(gpu.buffer(BS*K*w.expertStride)),context(ctx) {
         auto zero=[&](size_t n) { auto b=gpu.buffer(n*sizeof(float)); memset(b.contents,0,b.length); return b; };
         pleHistory=zero(9*R);
         for(U l=0;l<L;++l) {
@@ -1193,10 +1266,7 @@ static std::vector<int32_t> readIDs(NSArray* a) {
     std::vector<int32_t> v; v.reserve(a.count); for(NSNumber* o in a) v.push_back(o.intValue); return v;
 }
 
-static std::vector<int32_t> promptIDs(const fs::path& path) {
-    NSData* data=[NSData dataWithContentsOfFile:ns(path.string())];
-    check(data!=nil,"cannot read prompt token IDs: "+path.string());
-    id values=[NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
+static std::vector<int32_t> checkedPromptIDs(id values) {
     check([values isKindOfClass:[NSArray class]],"--prompt-ids expects a JSON array of token IDs");
     std::vector<int32_t> ids;
     for(id item in (NSArray*)values) {
@@ -1206,6 +1276,55 @@ static std::vector<int32_t> promptIDs(const fs::path& path) {
         ids.push_back(int32_t(x));
     }
     return ids;
+}
+
+static std::vector<int32_t> promptIDs(const fs::path& path) {
+    NSData* data=[NSData dataWithContentsOfFile:ns(path.string())];
+    check(data!=nil,"cannot read prompt token IDs: "+path.string());
+    return checkedPromptIDs([NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr]);
+}
+
+static void runRepl(Runner& runner,Tokenizer& bpe,U tokens,U context,U chunk,bool ignoreEOS) {
+    auto emit=[](NSDictionary* row) {
+        NSData* data=[NSJSONSerialization dataWithJSONObject:row options:0 error:nullptr];
+        check(data!=nil,"cannot encode REPL response");
+        std::cout.write(static_cast<const char*>(data.bytes),data.length); std::cout<<'\n'<<std::flush;
+    };
+    for(std::string line;std::getline(std::cin,line);) @autoreleasepool {
+        if(line.empty()) continue;
+        std::vector<int32_t> ids;
+        try {
+            auto data=[NSData dataWithBytes:line.data() length:line.size()];
+            id input=[NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:nullptr];
+            if([input isKindOfClass:[NSString class]]) ids=bpe.chat(sstr(input));
+            else ids=checkedPromptIDs(input);
+            check(!ids.empty() && ids.size()+tokens<=context,"empty prompt or context limit exceeded");
+        } catch(const std::exception& e) { emit(@{@"error":ns(e.what())}); continue; }
+        runner.resetRequest();
+        auto start=Clock::now(); V logits;
+        auto before=runner.expertCacheState().first;
+        uint64_t prefillReads=runner.expertBytes;
+        for(size_t i=0;i<ids.size();) {
+            size_t n=std::min<size_t>(chunk,ids.size()-i);
+            logits=runner.prefill(std::span<const int32_t>(ids).subspan(i,n),{},false,i+n==ids.size()); i+=n;
+        }
+        runner.finishPrefill(); prefillReads=runner.expertBytes-prefillReads;
+        auto ttft=elapsed(start); auto decodeStart=Clock::now();
+        uint64_t bytes=runner.expertBytes,hits=runner.expertHits;
+        NSMutableArray* generated=[NSMutableArray array]; std::string text; U steps=0;
+        for(U i=0;i<tokens;++i) {
+            int32_t next=int32_t(std::max_element(logits.begin(),logits.end())-logits.begin());
+            if(!ignoreEOS && (next==EOS || next==248046)) break;
+            [generated addObject:@(next)]; text+=bpe.text(next);
+            if(i+1<tokens) { logits=runner.decode({&next,1}); ++steps; }
+        }
+        // Token pieces may end with an incomplete UTF-8 character.
+        auto string=[[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSUTF8StringEncoding];
+        emit(@{@"text":string?:@"",@"ids":generated,@"cache_entries_before":@(before),
+               @"cache_entries_after":@(runner.expertCacheState().first),@"prefill_read_bytes":@(prefillReads),
+               @"decode_read_bytes":@(runner.expertBytes-bytes),@"decode_hits":@(runner.expertHits-hits),
+               @"decode_steps":@(steps),@"decode_tok_s":@(steps/elapsed(decodeStart)),@"ttft_s":@(ttft),@"total_s":@(elapsed(start))});
+    }
 }
 
 static constexpr size_t NoSeedChunk=size_t(-1);
@@ -1219,12 +1338,14 @@ static size_t seedChunk(size_t begin,size_t end,U width) {
 
 int main(int argc,const char** argv) {
     @autoreleasepool { try {
-        fs::path pack="packed/qwen4-35b-a3b-mlx-4bit", kernels="build/qwen4.metallib",
+        const fs::path affinePack="packed/qwen4-35b-a3b-mlx-4bit", compactPack="packed/qwen4-35b-a3b-sym-q2";
+        fs::path pack, kernels="build/qwen4.metallib",
                  tok="models/Qwen4-35B-A3B-MLX-4bit/tokenizer.json", golden, trace, qsaFixture, mtpDir, idsPath, prefixPath, forcedPath;
         std::string prompt; U tokens=32,ctx=0,cacheMB=5500,draftCount=3;
-        U prefillChunk=MaxPrefillWidth;
+        U prefillChunk=MaxPrefillWidth,ioWorkers=4;
+        bool splitIO=false,seedDirect=false;
         U prefixLimit=0,warmPerLayer=0,prefillSeed=0;
-        bool globalCache=false,persistHints=true;
+        bool globalCache=false,persistHints=true,preloadExperts=false,multiExpertVerify=true,repl=false;
         PrefillReadPolicy prefillReadPolicy=PrefillReadPolicy::Auto;
         bool halfDense=true,halfExperts=true,q4KV=true,kvExplicit=false;
         bool ignoreEOS=false,dumpIDs=false,profile=false,prefillProfile=false,verifyFourTest=false,kvTest=false,dumpGenerated=false;
@@ -1234,8 +1355,13 @@ int main(int argc,const char** argv) {
             if(arg=="--dump-ids") { dumpIDs=true; continue; }
             if(arg=="--profile-decode") { profile=true; continue; }
             if(arg=="--profile-prefill") { prefillProfile=true; continue; }
-            if(arg=="--prefill-seed" || arg=="--no-prefill-seed") { prefillSeed=arg=="--prefill-seed"?E:0; continue; }
+            if(arg=="--prefill-seed" || arg=="--no-prefill-seed") { prefillSeed=arg=="--prefill-seed"?E:0; seedDirect=false; continue; }
             if(arg=="--no-prefix-expert-hints") { persistHints=false; continue; }
+            if(arg=="--preload-experts") { preloadExperts=true; continue; }
+            if(arg=="--serial-expert-verify") { multiExpertVerify=false; continue; }
+            if(arg=="--repl") { repl=true; continue; }
+            if(arg=="--split-expert-io") { splitIO=true; continue; }
+            if(arg=="--prefill-seed-direct") { prefillSeed=E; seedDirect=true; continue; }
             if(arg=="--prefill-half-dense") { halfDense=true; continue; }
             if(arg=="--prefill-half-experts") { halfExperts=true; continue; }
             if(arg=="--no-prefill-half") { halfDense=halfExperts=false; continue; }
@@ -1248,8 +1374,12 @@ int main(int argc,const char** argv) {
             if(arg=="--help") {
                 std::cout << "qwen4-runner (--prompt TEXT | --prompt-ids FILE) [--tokens N] [--context N] [--prefill-chunk N] [--no-prefill-half] [--fp32-kv] [--prefill-read-ahead | --no-prefill-read-ahead] [--profile-prefill] [--prefix-cache FILE] [--prefix-tokens N] [--ignore-eos] [--profile-decode] [--dump-generated-ids] [--expert-cache-mb N]\n"
                              "  Prompt defaults: 1024-token Prefill chunks, compensated FP16 GEMM, and 4-bit paged KV above 2048; context cap 131072 (32768 with --fp32-kv).\n"
+                             "  Prompt pack: 2.25 bpw routed experts if installed, otherwise original affine. --pack DIR overrides it. Fixture modes default to original affine.\n"
+                             "  --repl: stdin/stdout JSON lines (prompt string or token array); reuse weights and expert cache across independent prompts.\n"
+                             "  Expert I/O experiments: --expert-io-workers N (2..8), --split-expert-io.\n"
+                             "  --prefill-seed-direct: read selected experts into final cache slots; seed chunk uses sparse reads.\n"
                              "  Expert cache: [--prefill-seed | --prefill-seed-per-layer N | --no-prefill-seed] [--prefix-warm-per-layer N] [--no-prefix-expert-hints]\n"
-                             "  Experimental: --expert-cache-policy layered|global. Benchmark: --forced-decode-ids FILE.\n"
+                             "  Experimental: --expert-cache-policy layered|global. Benchmark: --forced-decode-ids FILE; --preload-experts (full compact layered cache).\n"
                              "qwen4-runner --golden DIR --trace DIR\n"
                              "qwen4-runner --qsa-fixture DIR --trace DIR [--q4-kv]\n"
                              "qwen4-runner --prompt TEXT --mtp DIR [--mtp-draft 1|2|3] [--tokens N] [--expert-cache-mb N]\n"; return 0;
@@ -1259,6 +1389,7 @@ int main(int argc,const char** argv) {
             else if(arg=="--golden") golden=v; else if(arg=="--trace") trace=v; else if(arg=="--prompt") prompt=v;
             else if(arg=="--qsa-fixture") qsaFixture=v;
             else if(arg=="--prompt-ids") idsPath=v;
+            else if(arg=="--expert-io-workers") { auto n=std::stoul(v); check(n>=2 && n<=8,"--expert-io-workers must be 2..8"); ioWorkers=U(n); }
             else if(arg=="--forced-decode-ids") forcedPath=v;
             else if(arg=="--prefix-cache") prefixPath=v;
             else if(arg=="--prefill-seed-per-layer") { auto n=std::stoul(v); check(n<=E,"--prefill-seed-per-layer must be 0..256"); prefillSeed=U(n); }
@@ -1271,20 +1402,35 @@ int main(int argc,const char** argv) {
                 check(v=="1" || v=="2" || v=="3","--mtp-draft must be 1..3"); draftCount=U(v[0]-'0');
             }
             else if(arg=="--expert-cache-mb") {
-                auto mb=std::stoul(v); check(mb<=6500 && (!mb || mb>=609),"--expert-cache-mb must be 0 or 609..6500"); cacheMB=U(mb);
+                auto mb=std::stoul(v); check(mb<=9500 && (!mb || mb>=609),"--expert-cache-mb must be 0 or 609..9500"); cacheMB=U(mb);
             }
             else if(arg=="--tokens") tokens=U(std::stoul(v));
             else if(arg=="--context") { auto cap=std::stoul(v); check(cap>0 && cap<=MaxContext,"--context must be 1..131072"); ctx=U(cap); }
             else check(false,"unknown option "+arg);
         }
+        if(pack.empty())
+            pack=(golden.empty() && qsaFixture.empty() && !kvTest && fs::is_regular_file(compactPack/"layout.json"))?compactPack:affinePack;
         if(!kvExplicit && (!golden.empty() || !qsaFixture.empty())) q4KV=false;
         if(!ctx) ctx=(q4KV || kvTest)?MaxContext:ExactContext;
+        if(cacheMB>6500) {
+            int wired=0; size_t length=sizeof(wired);
+            check(sysctlbyname("iogpu.wired_limit_mb",&wired,&length,nullptr,0)==0 && wired>=14336,
+                  "expert caches above 6500 MB require iogpu.wired_limit_mb >= 14336 (admin opt-in)");
+            check(mtpDir.empty() && !prefillSeed && !warmPerLayer && ctx<=4096 && !kvTest && !verifyFourTest && golden.empty() && qsaFixture.empty(),
+                  "large expert cache trial requires --context 4096 or lower, without MTP, seeding or prewarm");
+        }
         check(q4KV || kvTest || ctx<=ExactContext,"--fp32-kv limits --context to 32768");
         bool input=!prompt.empty() || !idsPath.empty();
+        check(!repl || (!input && mtpDir.empty() && prefixPath.empty() && golden.empty() && qsaFixture.empty() &&
+                        forcedPath.empty() && !kvTest && !verifyFourTest && !preloadExperts && !prefillSeed && !dumpIDs && !dumpGenerated &&
+                        !profile && !prefillProfile && trace.empty() && tokens>0 && cacheMB<=6500),
+              "--repl supports independent greedy requests without MTP, snapshots, profiling or large caches");
         check(prompt.empty() || idsPath.empty(),"use --prompt or --prompt-ids, not both");
         check((mtpDir.empty() && prefixPath.empty()) || (input && golden.empty() && qsaFixture.empty() && !verifyFourTest && !kvTest),"--mtp and --prefix-cache are only for prompt mode");
         check(!(prefixLimit || warmPerLayer) || !prefixPath.empty(),"prefix options require --prefix-cache");
         check(!globalCache || (!prefillSeed && !warmPerLayer && cacheMB),"global cache is experimental and excludes seeding and prewarming");
+        check(!preloadExperts || (input && !globalCache && cacheMB && !prefillSeed && !warmPerLayer && mtpDir.empty() && !kvTest && !verifyFourTest && golden.empty() && qsaFixture.empty()),
+              "--preload-experts is for ordinary prompt decode with an otherwise empty layered cache");
         check(forcedPath.empty() || (input && mtpDir.empty() && golden.empty() && qsaFixture.empty() && !kvTest && !verifyFourTest),
               "--forced-decode-ids is for ordinary prompt decode only");
         if(kvTest) {
@@ -1321,6 +1467,8 @@ int main(int argc,const char** argv) {
                 }
                 Runner batch(pack,kernels,ctx);
                 batch.enableExpertCache(cacheMB,globalCache);
+                batch.setMultiExpertVerify(multiExpertVerify);
+                batch.setExpertIO(ioWorkers,splitIO);
                 batch.prefill(promptIDs,{},false,false);
                 auto begin=Clock::now(); auto got=batch.verifyTokens(candidates,true); batch.acceptVerify(candidates,k);
                 double batchWall=elapsed(begin);
@@ -1355,7 +1503,15 @@ int main(int argc,const char** argv) {
                      <<" cache_bytes="<<runner.cacheBytes()<<'\n';
             return 0;
         }
-        check(input,"pass --prompt, --prompt-ids or --golden; see --help");
+        if(repl) {
+            Tokenizer bpe(tok); Runner runner(pack,kernels,ctx);
+            runner.enableExpertCache(cacheMB,globalCache);
+            runner.setExpertIO(ioWorkers,splitIO);
+            runner.setPrefillReadPolicy(prefillReadPolicy); runner.setPromptHalf(halfDense,halfExperts); runner.setQ4KV(q4KV);
+            runRepl(runner,bpe,tokens,ctx,prefillChunk,ignoreEOS);
+            return 0;
+        }
+        check(input,"pass --prompt, --prompt-ids, --repl or --golden; see --help");
         auto cold=Clock::now(); Tokenizer bpe(tok);
         auto ids=idsPath.empty()?bpe.chat(prompt):promptIDs(idsPath);
         if(dumpIDs) { for(auto id:ids) std::cout<<id<<' '; std::cout<<'\n'; return 0; }
@@ -1365,6 +1521,9 @@ int main(int argc,const char** argv) {
         Runner runner(pack,kernels,ctx);
         runner.enableExpertCache(cacheMB,globalCache);
         runner.setSeedPerLayer(prefillSeed);
+        runner.setDirectSeed(seedDirect);
+        runner.setMultiExpertVerify(multiExpertVerify);
+        runner.setExpertIO(ioWorkers,splitIO);
         const U width=1+draftCount;
         bool mtpActive=!mtpDir.empty() && tokens>=width;
         U cut=prefixPath.empty()?0:U(std::min<size_t>(prefixLimit?prefixLimit:MaxContext,ids.size())/BS*BS);
@@ -1422,6 +1581,7 @@ int main(int argc,const char** argv) {
         auto [cacheEntries,cacheEpoch]=runner.expertCacheState();
         check(cacheEntries==cacheBefore.first+runner.prefillSeedEntries() && cacheEpoch==cacheBefore.second,
               "prefill changed cache beyond empty-slot seeding");
+        if(preloadExperts) runner.preloadExperts();
         double ttft=elapsed(start),coldTTFT=elapsed(cold);
         if(prefillProfile) {
             auto timing=runner.gpuTiming();
@@ -1500,8 +1660,8 @@ int main(int argc,const char** argv) {
                     <<" sync_bubble_ms="<<1000*runner.lastSyncExclusive
                     <<" io_gpu_overlap_ms="<<1000*runner.lastIOOverlap
                     <<" wait_calls="<<timing.waits
-                    <<" accept_commit_ms="<<1000*(checked-computed)<<" miss_experts="<<bytes/STRIDE<<" pread_bytes="<<bytes
-                    <<" cached_experts="<<hits<<" route_union="<<hits+bytes/STRIDE<<'\n';
+                     <<" accept_commit_ms="<<1000*(checked-computed)<<" miss_experts="<<bytes/runner.expertStride()<<" pread_bytes="<<bytes
+                     <<" cached_experts="<<hits<<" route_union="<<hits+bytes/runner.expertStride()<<'\n';
             }
             double sec=elapsed(decodeStart);
             std::cout<<'\n';
@@ -1514,7 +1674,8 @@ int main(int argc,const char** argv) {
                      <<" mtp_width="<<width
                      <<" verify_pread_bytes="<<verifyBytes<<" verify_cache_hits="<<verifyHits
                      <<" verify_pread_s="<<preadWall<<" verify_gpu_s="<<gpuWall
-                     <<" expert_cache_bytes="<<runner.cacheBytes()<<'\n';
+                   <<" expert_cache_bytes="<<runner.cacheBytes()<<" expert_stride_bytes="<<runner.expertStride()
+                   <<" expert_cache_entries="<<runner.expertCacheState().first<<'\n';
             reportIDs();
             return 0;
         }
@@ -1562,7 +1723,8 @@ int main(int argc,const char** argv) {
                   <<" expert_io_s="<<runner.ioSeconds<<" metal_wait_s="<<runner.gpuSeconds()
                   <<" expert_hits_decode="<<runner.expertHits-hitsBefore
                   <<" expert_hit_pct_decode="<<(steps?100.*(runner.expertHits-hitsBefore)/(size_t(steps)*L*K):0)
-                  <<" expert_cache_bytes="<<runner.cacheBytes()<<'\n';
+                   <<" expert_cache_bytes="<<runner.cacheBytes()<<" expert_stride_bytes="<<runner.expertStride()
+                   <<" expert_cache_entries="<<runner.expertCacheState().first<<'\n';
         reportIDs();
         if(!forced.empty()) {
             std::cerr<<"forced_greedy_ids:";

@@ -9,7 +9,7 @@ sh tools/build_qwen4.sh
 build/qwen4-runner --prompt '用中文写一段不少于一百字的短文，介绍月球的特点。只输出正文。' --tokens 32
 ```
 
-The tokenizer reads `models/Qwen4-35B-A3B-MLX-4bit/tokenizer.json`; inference uses `packed/qwen4-35b-a3b-mlx-4bit/`. `--context` caps prompt plus generation (default and maximum: 131,072 tokens). KV storage grows on demand. It stays FP32 through 2,048 tokens and uses 4-bit pages beyond that. `--fp32-kv` keeps KV in FP32 and limits the context to 32,768 tokens.
+The tokenizer reads `models/Qwen4-35B-A3B-MLX-4bit/tokenizer.json`. Normal inference uses `packed/qwen4-35b-a3b-sym-q2/` if installed, otherwise `packed/qwen4-35b-a3b-mlx-4bit/`. `--pack DIR` overrides this choice. `--context` caps prompt plus generation (default and maximum: 131,072 tokens). KV storage grows on demand. It stays FP32 through 2,048 tokens and uses 4-bit pages beyond that. `--fp32-kv` keeps KV in FP32 and limits the context to 32,768 tokens.
 
 ## Decode scheduling
 
@@ -26,6 +26,24 @@ The default expert cache budget is 5,500 MB, with or without MTP. Use `--expert-
 - `--expert-cache-policy global` is an experimental pooled LRU at the same byte budget. It permits any layer to use free slots in any buffer page. Test it independently of seeding and snapshot warm; `layered` selects the fixed per-layer cache.
 
 Layered caching remains the default; copying and warm reads are opt-in. On one 2,049-token replay, `--prefill-seed-per-layer 32` cut the first Decode step from 517 to 320 ms and reduced the first 16 steps' reads from 3.34 to 2.66 GB. Process wall time barely changed. Global LRU improved Decode by 1.7–4.1% on two short prompts, with effectively no hit-rate change on the 16-step 2,049-token replay. See `tools/test_qwen4_cache_seed.py` and `tools/test_qwen4_cache_policy.py` for the A/B tests.
+
+## Experimental compact routed experts
+
+2.25 bits per weight is the speed default when that pack is installed. To generate it, build the latest Metal library and requantize your existing pack locally (NumPy is only required by the offline packer):
+
+```sh
+.venv-golden/bin/python tools/pack_qwen4.py \
+  --requantize-from-pack packed/qwen4-35b-a3b-mlx-4bit \
+  --expert-bits 2 --output packed/qwen4-35b-a3b-sym-q2
+sh tools/build_qwen4.sh
+build/qwen4-runner --prompt 'Explain tides.' --tokens 32
+```
+
+Only routed gate, up and down projections are requantized. Each group of 64 stores one BF16 scale and a symmetric mid-rise code with no stored bias. `resident.bin` and `engram.bin` are shared on the same filesystem by hard link; treat them as immutable. Expert slots are 1,277,952 bytes (3.25 bpw) or 884,736 bytes (2.25 bpw), versus 1,900,544 bytes in the original pack. Both compact formats are lossy. Use `--pack packed/qwen4-35b-a3b-mlx-4bit` for original expert weights. Add `--no-prefill-half --fp32-kv` for the reference compute modes as well.
+
+Large-cache measurements are opt-in (`--expert-cache-mb 9000` or `9500`, `--context 4096` or less, without MTP, seeding or prewarm). Above 6,500 MB the runner requires a system `iogpu.wired_limit_mb` of at least 14,336, and stops if macOS reports memory pressure. This does not guarantee safe or faster execution. `--preload-experts` is a cold-start experiment for a layered compact cache that fits all experts. It reads them **before** the first generated token, and does not imply zero system page faults or zero swap.
+
+On the M4 16 GB test host, in one 96-step forced code replay at a 5,500 MB cache, affine ran at 7.55–7.69 tok/s, 3.25 bpw at 9.29–9.66 tok/s, and 2.25 bpw at 13.83–14.54 tok/s. On a second forced JSON replay the same formats reached 6.05, 7.66 and 10.21 tok/s. In greedy smoke tests, affine and 3.25 bpw passed strict JSON, Chinese formatting and 5.8K-token retrieval; 2.25 bpw passed only Chinese formatting. Larger budgets regressed on this host. Fully preloading 2.25 bpw recorded 100% Decode expert hit rate and no expert `pread`, but increased system swap by about 880 MiB and ran at only 4.57 tok/s. Use `tools/bench_qwen4_lowbit.py` to compare with the same prompt and forced IDs.
 
 ## Prefill
 
@@ -50,6 +68,26 @@ build/qwen4-runner --prompt-ids turn.json --prefix-cache build/session-1.pfx --t
 `--prompt TEXT` also works. The runner reuses an exact leading token match and prefills only the rest. Snapshots end on an eight-token boundary; add `--prefix-tokens N` to cap the saved prefix at a stable boundary (for example, before the changing assistant marker). `prefix_cache_hit_tokens` reports the number of skipped prefill tokens. Model, Metal build, precision mode, or draft pack changes invalidate a snapshot.
 
 Snapshots include model state, optional MTP state, and, when there is a grouped Prefill and a layered cache, a checksummed section with ranked `uint16` expert IDs (about 5.7 KB at the default budget). Use `--no-prefix-expert-hints` to omit the list when saving. Expert weights are never saved. Old `Q4PFX002` snapshots still restore without hints. Keep snapshots private: they contain prompt token IDs. A 2K prefix uses about 160 MB on disk; storing snapshots is opt-in.
+
+## Decode experiments
+
+- **Compact MTP:** use `--mtp packed/qwen4-mtp-q4-affine --mtp-draft 2` (or `3`). Compact verification shares routed gate/up and down weights across the token columns. `--serial-expert-verify` selects the old per-token expert projection path for A/B.
+- **Resident pack:** run `.venv-golden/bin/python tools/pack_qwen4_resident.py packed/qwen4-35b-a3b-sym-q2 packed/qwen4-35b-a3b-sym-q2-resident4` and select the result with `--pack`. This splits the byte-exact embedding into a row-wise `pread` file and requantizes the LM head to affine Q4. Use `--head-bits 8` to keep the original head.
+- **Persistent cache:** `--repl` accepts one JSON prompt string or token-ID array per line and returns one JSON response with hits, read bytes and timing. It retains the expert cache across independent greedy requests but resets sequence state; this is not a chat-history store or a network server.
+- **Direct seeding:** `--prefill-seed-direct` reads the last eligible grouped chunk's selected experts directly into free layered-cache slots and uses those bytes for Prefill. It neither copies weights nor evicts residents. This switches that chunk from full-layer read-ahead to sparse reads, so TTFT can regress even with fewer bytes. Cap it with `--prefill-seed-per-layer N` after the direct flag.
+- **Expert I/O:** `--expert-io-workers 8` changes the read pool limit; `--split-expert-io` can start the first half's GPU kernels before the remaining reads complete. It uses two independent events and still uses one host route wait per layer. Defaults remain four workers and one event.
+
+On the M4 16 GB test host (5,500 MB cache):
+
+| Trial | Result |
+| --- | --- |
+| Compact MTP, 40-step code task | 2.25 bpw: 8.81 → 10.55 tok/s with two drafts; 3.25 bpw: 7.15 → 8.23 tok/s with three. Greedy IDs matched. |
+| Q4 head, 96-step forced code replay | `resident.bin`: 3.02 → 2.23 GB. Median tail GPU time: 5.30 → 3.00 ms. No clear reduction in peak process footprint. |
+| Direct seeding, 2,049-token prompt | 4,133 experts admitted with zero copied bytes. First 16 Decode steps: 1.58 → 0.55 GB read. Cold TTFT: 15.15 → 17.73 s. |
+| REPL, independent 33-token requests | Two different-prompt transitions improved from 8.04 → 10.43 and 8.61 → 13.86 tok/s. Same-prompt replay reached 19.26 tok/s; this is not a cold-request rate. |
+| Split I/O with eight workers, two forced 96-step replays | 12.22 → 14.53 and 10.30 → 10.92 tok/s, with unchanged logits and read bytes. |
+
+See `tools/test_qwen4_decode_next.py` and `tools/test_qwen4_direct_seed.py` for the comparisons. The results are from independent trials and should not be added together.
 
 ## MLX alignment
 

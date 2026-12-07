@@ -43,6 +43,7 @@ static Digest prefixIdentity(const fs::path& pack,const fs::path& kernels,const 
     };
     add(kernels);
     for(const char* name:{"layout.json","resident.bin","experts.bin","engram.bin"}) add(pack/name);
+    if(fs::is_regular_file(pack/"embedding.bin")) add(pack/"embedding.bin");
     if(!draft.empty()) { add(draft/"mtp.json"); add(draft/"mtp.bin"); }
     Digest ret;
     CC_SHA256(fields.data(),CC_LONG(fields.size()*sizeof(fields[0])),ret.data());
