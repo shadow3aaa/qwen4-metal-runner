@@ -851,7 +851,9 @@ class Runner {
                  <<" max_pread_return_bytes="<<prefillStream.syscalls.maxReturned
                  <<" prefetched_layers="<<prefillStream.aheadLayers<<" prefetch_gpu_overlap_s="<<prefillStream.aheadOverlap
                  <<" prefetch_gate_wait_s="<<prefillStream.aheadGateWait
-                 <<" seed_entries="<<seedEntries<<" seed_copy_bytes="<<uint64_t(seedEntries)*STRIDE<<" seed_s="<<seedSeconds;
+                 <<" seed_entries="<<seedEntries<<" seed_copy_bytes="<<uint64_t(seedEntries)*STRIDE<<" seed_s="<<seedSeconds
+                 <<" seed_alloc_s="<<seedAllocSeconds<<" seed_copy_with_faults_s="<<seedCopySeconds
+                 <<" seed_gate_s="<<seedGateSeconds;
     }
     void setPrefillReadPolicy(PrefillReadPolicy policy) { prefillReadPolicy=policy; }
     void setPromptHalf(bool dense,bool experts) { gpu.promptHalfDense=dense; gpu.promptHalfExperts=experts; }
@@ -865,6 +867,7 @@ class Runner {
     void finishPrefill() { prefillBanks={}; }
     void enableExpertCache(U mb,bool globalPolicy=false) { if(mb) cache=std::make_unique<ExpertCache>(gpu,w.experts,mb,globalPolicy); }
     void setSeedPerLayer(U n) { seedPerLayer=n; }
+    void setSeedOverlap(bool on) { overlapSeed=on; }
     uint64_t cacheBytes() const { return cache?cache->bytes:0; }
     std::pair<U,uint64_t> expertCacheState() const { return cache?cache->state():std::pair<U,uint64_t>{}; }
     U prefillSeedEntries() const { return seedEntries; }
@@ -1224,7 +1227,7 @@ int main(int argc,const char** argv) {
         std::string prompt; U tokens=32,ctx=0,cacheMB=5500,draftCount=3;
         U prefillChunk=MaxPrefillWidth;
         U prefixLimit=0,warmPerLayer=0,prefillSeed=0;
-        bool globalCache=false,persistHints=true;
+        bool globalCache=false,persistHints=true,seedOverlap=false;
         PrefillReadPolicy prefillReadPolicy=PrefillReadPolicy::Auto;
         bool halfDense=true,halfExperts=true,q4KV=true,kvExplicit=false;
         bool ignoreEOS=false,dumpIDs=false,profile=false,prefillProfile=false,verifyFourTest=false,kvTest=false,dumpGenerated=false;
@@ -1234,7 +1237,8 @@ int main(int argc,const char** argv) {
             if(arg=="--dump-ids") { dumpIDs=true; continue; }
             if(arg=="--profile-decode") { profile=true; continue; }
             if(arg=="--profile-prefill") { prefillProfile=true; continue; }
-            if(arg=="--prefill-seed" || arg=="--no-prefill-seed") { prefillSeed=arg=="--prefill-seed"?E:0; continue; }
+            if(arg=="--prefill-seed" || arg=="--no-prefill-seed") { prefillSeed=arg=="--prefill-seed"?E:0; seedOverlap=false; continue; }
+            if(arg=="--prefill-seed-overlap") { prefillSeed=E; seedOverlap=true; continue; }
             if(arg=="--no-prefix-expert-hints") { persistHints=false; continue; }
             if(arg=="--prefill-half-dense") { halfDense=true; continue; }
             if(arg=="--prefill-half-experts") { halfExperts=true; continue; }
@@ -1248,7 +1252,7 @@ int main(int argc,const char** argv) {
             if(arg=="--help") {
                 std::cout << "qwen4-runner (--prompt TEXT | --prompt-ids FILE) [--tokens N] [--context N] [--prefill-chunk N] [--no-prefill-half] [--fp32-kv] [--prefill-read-ahead | --no-prefill-read-ahead] [--profile-prefill] [--prefix-cache FILE] [--prefix-tokens N] [--ignore-eos] [--profile-decode] [--dump-generated-ids] [--expert-cache-mb N]\n"
                              "  Prompt defaults: 1024-token Prefill chunks, compensated FP16 GEMM, and 4-bit paged KV above 2048; context cap 131072 (32768 with --fp32-kv).\n"
-                             "  Expert cache: [--prefill-seed | --prefill-seed-per-layer N | --no-prefill-seed] [--prefix-warm-per-layer N] [--no-prefix-expert-hints]\n"
+                             "  Expert cache: [--prefill-seed | --prefill-seed-overlap | --prefill-seed-per-layer N | --no-prefill-seed] [--prefix-warm-per-layer N] [--no-prefix-expert-hints]\n"
                              "  Experimental: --expert-cache-policy layered|global. Benchmark: --forced-decode-ids FILE.\n"
                              "qwen4-runner --golden DIR --trace DIR\n"
                              "qwen4-runner --qsa-fixture DIR --trace DIR [--q4-kv]\n"
@@ -1365,6 +1369,7 @@ int main(int argc,const char** argv) {
         Runner runner(pack,kernels,ctx);
         runner.enableExpertCache(cacheMB,globalCache);
         runner.setSeedPerLayer(prefillSeed);
+        runner.setSeedOverlap(seedOverlap);
         const U width=1+draftCount;
         bool mtpActive=!mtpDir.empty() && tokens>=width;
         U cut=prefixPath.empty()?0:U(std::min<size_t>(prefixLimit?prefixLimit:MaxContext,ids.size())/BS*BS);

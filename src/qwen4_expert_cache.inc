@@ -82,20 +82,27 @@ public:
         for(const auto& slab:slabs) for(int id:slab.owners) count+=id>=0;
         return {count,age};
     }
-    U seed(U layer,std::span<const uint16_t> ids,const void* data,const std::array<U,E>& sourceSlots) {
+    struct SeedSample { U count=0; double alloc=0,copy=0; };
+    U seed(U layer,std::span<const uint16_t> ids,const void* data,const std::array<U,E>& sourceSlots,SeedSample* sample=nullptr) {
         auto& s=slabs[layer];
         auto src=static_cast<const char*>(data);
         U slot=0,count=0;
+        double started=metalClock();
         for(U id:ids) {
             check(id<E,"invalid expert seed ID");
             if(s.slots[id]>=0) continue;
             while(slot<s.capacity && s.owners[slot]>=0) ++slot;
             if(slot==s.capacity) break;
             check(sourceSlots[id]<E,"expert seed is not staged");
-            if(!s.buffer) s.buffer=gpu.buffer(size_t(s.capacity)*STRIDE);
+            if(!s.buffer) {
+                double t=metalClock();
+                s.buffer=gpu.buffer(size_t(s.capacity)*STRIDE);
+                if(sample) sample->alloc+=metalClock()-t;
+            }
             memcpy(static_cast<char*>(s.buffer.contents)+slot*STRIDE,src+sourceSlots[id]*STRIDE,STRIDE);
             admit(s,slot,id); ++slot; ++count;
         }
+        if(sample) { sample->count=count; sample->copy=metalClock()-started-sample->alloc; }
         return count;
     }
 

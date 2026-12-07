@@ -12,7 +12,8 @@
     std::future<ExpertCache::WarmResult> prefixWarm;
     U seedEntries=0;
     U seedPerLayer=E;
-    double seedSeconds=0;
+    bool overlapSeed=false;
+    double seedSeconds=0,seedAllocSeconds=0,seedCopySeconds=0,seedGateSeconds=0;
 
     void accountPrefillRead(const PrefillRead& r) {
         prefillStream.extents+=r.extents; prefillStream.experts+=r.experts;
@@ -106,7 +107,31 @@
         auto pending=ahead?std::future<PrefillRead>{}:read(0);
         auto sharedCommand=gpu.submit();
         uint64_t before=prefillStream.experts;
+        double rankSeconds=0;
+        std::vector<uint16_t> ranked;
+        std::array<U,E> slots{};
+        std::future<ExpertCache::SeedSample> copying;
         try {
+            if((seed || capture) && cache) {
+                const double start=metalClock();
+                std::array<U,E> tail{},total{};
+                slots.fill(E);
+                ranked.reserve(active.size());
+                for(U j=0;j<active.size();++j) {
+                    U id=active[j].id;
+                    total[id]=active[j].count; slots[id]=ahead?id:j;
+                    ranked.push_back(uint16_t(id));
+                }
+                for(U t=n-std::min(n,128u);t<n;++t) for(U k=0;k<K;++k) ++tail[ids[t*K+k]];
+                std::sort(ranked.begin(),ranked.end(),[&](U a,U b) {
+                    if(tail[a]!=tail[b]) return tail[a]>tail[b];
+                    if(total[a]!=total[b]) return total[a]>total[b];
+                    return a<b;
+                });
+                if(capture) prefixHints[layer].assign(ranked.begin(),ranked.begin()+std::min<size_t>(cache->capacity(layer),ranked.size()));
+                if(seed) ranked.resize(std::min<size_t>(seedPerLayer,ranked.size()));
+                rankSeconds=metalClock()-start;
+            }
             if(ahead) {
                 double start=metalClock();
                 auto r=ahead->pending.get();
@@ -122,40 +147,42 @@
                              <<" read_s="<<r.time.end-r.time.start<<" gate_wait_s="<<gate<<'\n';
                 }
             } else accountPrefillRead(pending.get());
+            auto bank=prefillBanks[ahead?layer%2:0];
+            auto copy=[&,bank] {
+                @autoreleasepool {
+                    ExpertCache::SeedSample sample;
+                    cache->seed(layer,ranked,bank.contents,slots,&sample);
+                    return sample;
+                }
+            };
+            if(seed && overlapSeed) {
+                // This layer's pread has completed. The worker and GPU only
+                // read this bank; the worker writes exclusively to the cache.
+                double start=metalClock();
+                copying=std::async(std::launch::async,copy);
+                seedGateSeconds+=metalClock()-start;
+            }
             gpu.begin(false);
-            encode(prefillBanks[ahead?layer%2:0],U(active.size()));
+            encode(bank,U(active.size()));
             gpu.barrier();
             gpu.point(Metal::ReduceInject,n*H,{gpu.buf(routed),gpu.buf(probabilities),gpu.buf(shared),gpu.buf(share),gpu.buf(h),gpu.buf(indices),gpu.buf(scale)});
             auto cb=gpu.submit(); gpu.waitFast(cb);
             gpu.collect(sharedCommand); sharedCommand=nil;
             gpu.collect(cb);
+            if(seed) {
+                double start=metalClock();
+                // Join before return, hence before either bank can be reused
+                // and before any cache consumer can see these slots.
+                auto result=copying.valid()?copying.get():copy();
+                seedGateSeconds+=rankSeconds+metalClock()-start;
+                seedEntries+=result.count;
+                seedAllocSeconds+=result.alloc; seedCopySeconds+=result.copy;
+                seedSeconds+=rankSeconds+result.alloc+result.copy;
+            }
         } catch(...) {
             gpu.discardEncoding();
             if(sharedCommand) [sharedCommand waitUntilCompleted];
             throw;
-        }
-        if((seed || capture) && cache) {
-            const double start=metalClock();
-            std::array<U,E> tail{}, total{}, slots;
-            slots.fill(E);
-            for(U j=0;j<active.size();++j) {
-                U id=active[j].id;
-                total[id]=active[j].count; slots[id]=ahead?id:j;
-            }
-            for(U t=n-std::min(n,128u);t<n;++t) for(U k=0;k<K;++k) ++tail[ids[t*K+k]];
-            std::vector<uint16_t> ranked;
-            for(auto a:active) ranked.push_back(uint16_t(a.id));
-            std::sort(ranked.begin(),ranked.end(),[&](U a,U b) {
-                if(tail[a]!=tail[b]) return tail[a]>tail[b];
-                if(total[a]!=total[b]) return total[a]>total[b];
-                return a<b;
-            });
-            if(capture) prefixHints[layer].assign(ranked.begin(),ranked.begin()+std::min<size_t>(cache->capacity(layer),ranked.size()));
-            if(seed) {
-                seedEntries+=cache->seed(layer,std::span<const uint16_t>(ranked).first(std::min<size_t>(seedPerLayer,ranked.size())),
-                                         prefillBanks[ahead?layer%2:0].contents,slots);
-                seedSeconds+=metalClock()-start;
-            }
         }
         if(gpu.profile) std::cerr<<"prefill_layer layer="<<layer<<" pos="<<pos<<" tokens="<<n
                                  <<" unique_experts="<<active.size()<<" expert_reads="<<prefillStream.experts-before<<'\n';
