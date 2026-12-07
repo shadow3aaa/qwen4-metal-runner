@@ -16,7 +16,8 @@ def fields(line):
 def main():
     runner,kernels,prompts,forceds,out=map(Path,sys.argv[1:])
     out.mkdir()
-    common=[str(runner),'--kernels',str(kernels),'--expert-cache-mb','5500','--context','4096']
+    common=[str(runner),'--kernels',str(kernels),'--expert-cache-mb','5500','--context','4096',
+            '--expert-io-workers','4','--no-split-expert-io']
     q2='packed/qwen4-35b-a3b-sym-q2'; q3='packed/qwen4-35b-a3b-sym-q3'
     slim='packed/qwen4-35b-a3b-sym-q2-resident4'; draft='packed/qwen4-mtp-q4-affine'
 

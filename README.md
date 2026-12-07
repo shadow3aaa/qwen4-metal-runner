@@ -14,6 +14,8 @@ build/qwen4-runner --prompt '用中文解释天空为什么是蓝色的。' --to
 
 The repository does not include model weights, tokenizers, packed files, generated golden fixtures, or compiled binaries. Python is used by offline tools and tests, not by the runner. To regenerate MLX fixtures, see the pinned reference and scripts in the [runner notes](QWEN4_RUNNER.md#mlx-alignment).
 
+If the [3.25 bpw routed-expert pack](QWEN4_RUNNER.md#experimental-compact-routed-experts) is installed, the runner uses it by default. Otherwise it uses the original affine pack. Use `--repl` to keep expert weights cached across independent requests.
+
 ## Start reading here
 
 | Area | Source |

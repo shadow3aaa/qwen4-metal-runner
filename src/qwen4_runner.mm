@@ -15,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -917,9 +918,9 @@ class Runner {
     std::pair<uint64_t,uint64_t> promptHalfCalls() const { return {gpu.halfDenseCalls,gpu.halfExpertCalls}; }
     void finishPrefill() { prefillBanks={}; }
     void resetRequest() {
-        check(!mtp && !verifyWidth && !prefixWarm.valid(),"cannot reset active draft or prewarm");
+        check(!verifyWidth && !prefixWarm.valid(),"cannot reset active verification or prewarm");
         finishPrefill();
-        attentionState={}; trunkHidden.clear();
+        attentionState={}; draftAttention={}; draftRows=0; trunkHidden.clear();
         pos=0; prev=older=EOS;
         memset(pleHistory.contents,0,pleHistory.length);
         for(U l=0;l<L;++l) if(deltaState[l]) {
@@ -1284,7 +1285,59 @@ static std::vector<int32_t> promptIDs(const fs::path& path) {
     return checkedPromptIDs([NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr]);
 }
 
-static void runRepl(Runner& runner,Tokenizer& bpe,U tokens,U context,U chunk,bool ignoreEOS) {
+static int32_t greedyID(std::span<const float> scores) {
+    return int32_t(std::max_element(scores.begin(),scores.end())-scores.begin());
+}
+
+static bool stopsAt(int32_t id,bool ignoreEOS) { return !ignoreEOS && (id==EOS || id==248046); }
+
+static void primeDraft(Runner& runner,std::span<const int32_t> ids,V& prior) {
+    V hidden=runner.captureTrunk();
+    for(size_t t=0;t<ids.size();++t) {
+        if(!prior.empty()) runner.draftStep(prior,ids[t],false);
+        prior.assign(hidden.begin()+t*R,hidden.begin()+(t+1)*R);
+    }
+}
+
+struct SpecBatch {
+    std::array<int32_t,VerifyWidth> ids{};
+    U accepted=0;
+    double draft=0, verify=0, commit=0, resync=0;
+    GpuTiming timing;
+    uint64_t bytes=0,hits=0;
+};
+
+static SpecBatch speculate(Runner& runner,V& logits,V& prior,U width,bool ignoreEOS,bool profile) {
+    SpecBatch result;
+    result.ids[0]=greedyID(logits);
+    auto ids=std::span<int32_t>(result.ids).first(width);
+    auto tm=Clock::now();
+    V hidden=prior; size_t prefix=runner.draftLength();
+    for(U j=0;j+1<width;++j) {
+        auto [next,draft]=runner.draftStep(hidden,ids[j],true);
+        ids[j+1]=greedyID(draft); hidden=std::move(next);
+    }
+    result.draft=elapsed(tm);
+    runner.finishPrefixWarm();
+    auto timing=runner.gpuTiming(); auto bytes=runner.expertBytes,hits=runner.expertHits;
+    tm=Clock::now(); auto verified=runner.verifyTokens(ids,profile);
+    double computed=elapsed(tm);
+    U k=1;
+    while(k<width && !stopsAt(ids[k],ignoreEOS) && greedyID(std::span<const float>(verified).subspan((k-1)*VOCAB,VOCAB))==ids[k]) ++k;
+    runner.acceptVerify(ids,k);
+    result.accepted=k; result.verify=elapsed(tm); result.commit=result.verify-computed;
+    result.timing=runner.gpuTiming()-timing; result.bytes=runner.expertBytes-bytes; result.hits=runner.expertHits-hits;
+    tm=Clock::now(); hidden=runner.captureTrunk();
+    // Replace draft KV rows for accepted guesses with the committed target state.
+    runner.trimDraft(prefix+1);
+    for(U j=1;j<k;++j) runner.draftStep({hidden.data()+(j-1)*R,R},ids[j],false);
+    prior.assign(hidden.begin()+(k-1)*R,hidden.begin()+k*R);
+    logits.assign(verified.begin()+(k-1)*VOCAB,verified.begin()+k*VOCAB);
+    result.resync=elapsed(tm);
+    return result;
+}
+
+static void runRepl(Runner& runner,Tokenizer& bpe,U tokens,U context,U chunk,bool ignoreEOS,U width) {
     auto emit=[](NSDictionary* row) {
         NSData* data=[NSJSONSerialization dataWithJSONObject:row options:0 error:nullptr];
         check(data!=nil,"cannot encode REPL response");
@@ -1301,29 +1354,42 @@ static void runRepl(Runner& runner,Tokenizer& bpe,U tokens,U context,U chunk,boo
             check(!ids.empty() && ids.size()+tokens<=context,"empty prompt or context limit exceeded");
         } catch(const std::exception& e) { emit(@{@"error":ns(e.what())}); continue; }
         runner.resetRequest();
-        auto start=Clock::now(); V logits;
+        auto start=Clock::now(); V logits,prior; double prime=0;
         auto before=runner.expertCacheState().first;
         uint64_t prefillReads=runner.expertBytes;
         for(size_t i=0;i<ids.size();) {
             size_t n=std::min<size_t>(chunk,ids.size()-i);
-            logits=runner.prefill(std::span<const int32_t>(ids).subspan(i,n),{},false,i+n==ids.size()); i+=n;
+            auto input=std::span<const int32_t>(ids).subspan(i,n);
+            logits=runner.prefill(input,{},false,i+n==ids.size());
+            if(width) { auto tm=Clock::now(); primeDraft(runner,input,prior); prime+=elapsed(tm); }
+            i+=n;
         }
         runner.finishPrefill(); prefillReads=runner.expertBytes-prefillReads;
         auto ttft=elapsed(start); auto decodeStart=Clock::now();
         uint64_t bytes=runner.expertBytes,hits=runner.expertHits;
-        NSMutableArray* generated=[NSMutableArray array]; std::string text; U steps=0;
-        for(U i=0;i<tokens;++i) {
-            int32_t next=int32_t(std::max_element(logits.begin(),logits.end())-logits.begin());
-            if(!ignoreEOS && (next==EOS || next==248046)) break;
-            [generated addObject:@(next)]; text+=bpe.text(next);
-            if(i+1<tokens) { logits=runner.decode({&next,1}); ++steps; }
+        NSMutableArray* generated=[NSMutableArray array]; std::string text;
+        auto add=[&](int32_t id) { [generated addObject:@(id)]; text+=bpe.text(id); };
+        U batches=0,guesses=0,accepted=0;
+        while(generated.count<tokens) {
+            int32_t next=greedyID(logits);
+            if(stopsAt(next,ignoreEOS)) break;
+            if(width && tokens-generated.count>=width && runner.canSpeculate(width)) {
+                auto result=speculate(runner,logits,prior,width,ignoreEOS,false);
+                for(U j=0;j<result.accepted;++j) add(result.ids[j]);
+                ++batches; guesses+=width-1; accepted+=result.accepted-1;
+            } else {
+                add(next);
+                if(generated.count<tokens) logits=runner.decode({&next,1});
+            }
         }
+        U steps=generated.count?U(generated.count-1):0;
         // Token pieces may end with an incomplete UTF-8 character.
         auto string=[[NSString alloc] initWithBytes:text.data() length:text.size() encoding:NSUTF8StringEncoding];
         emit(@{@"text":string?:@"",@"ids":generated,@"cache_entries_before":@(before),
                @"cache_entries_after":@(runner.expertCacheState().first),@"prefill_read_bytes":@(prefillReads),
                @"decode_read_bytes":@(runner.expertBytes-bytes),@"decode_hits":@(runner.expertHits-hits),
-               @"decode_steps":@(steps),@"decode_tok_s":@(steps/elapsed(decodeStart)),@"ttft_s":@(ttft),@"total_s":@(elapsed(start))});
+               @"decode_steps":@(steps),@"decode_tok_s":@(steps/elapsed(decodeStart)),@"ttft_s":@(ttft),@"total_s":@(elapsed(start)),
+               @"mtp_batches":@(batches),@"mtp_guesses":@(guesses),@"mtp_accepted":@(accepted),@"draft_prime_s":@(prime)});
     }
 }
 
@@ -1338,12 +1404,13 @@ static size_t seedChunk(size_t begin,size_t end,U width) {
 
 int main(int argc,const char** argv) {
     @autoreleasepool { try {
-        const fs::path affinePack="packed/qwen4-35b-a3b-mlx-4bit", compactPack="packed/qwen4-35b-a3b-sym-q2";
+        const fs::path affinePack="packed/qwen4-35b-a3b-mlx-4bit", qualityPack="packed/qwen4-35b-a3b-sym-q3";
         fs::path pack, kernels="build/qwen4.metallib",
                  tok="models/Qwen4-35B-A3B-MLX-4bit/tokenizer.json", golden, trace, qsaFixture, mtpDir, idsPath, prefixPath, forcedPath;
         std::string prompt; U tokens=32,ctx=0,cacheMB=5500,draftCount=3;
-        U prefillChunk=MaxPrefillWidth,ioWorkers=4;
-        bool splitIO=false,seedDirect=false;
+        U prefillChunk=MaxPrefillWidth,ioWorkers=0;
+        std::optional<bool> splitIO;
+        bool seedDirect=false;
         U prefixLimit=0,warmPerLayer=0,prefillSeed=0;
         bool globalCache=false,persistHints=true,preloadExperts=false,multiExpertVerify=true,repl=false;
         PrefillReadPolicy prefillReadPolicy=PrefillReadPolicy::Auto;
@@ -1360,7 +1427,7 @@ int main(int argc,const char** argv) {
             if(arg=="--preload-experts") { preloadExperts=true; continue; }
             if(arg=="--serial-expert-verify") { multiExpertVerify=false; continue; }
             if(arg=="--repl") { repl=true; continue; }
-            if(arg=="--split-expert-io") { splitIO=true; continue; }
+            if(arg=="--split-expert-io" || arg=="--no-split-expert-io") { splitIO=arg=="--split-expert-io"; continue; }
             if(arg=="--prefill-seed-direct") { prefillSeed=E; seedDirect=true; continue; }
             if(arg=="--prefill-half-dense") { halfDense=true; continue; }
             if(arg=="--prefill-half-experts") { halfExperts=true; continue; }
@@ -1374,9 +1441,10 @@ int main(int argc,const char** argv) {
             if(arg=="--help") {
                 std::cout << "qwen4-runner (--prompt TEXT | --prompt-ids FILE) [--tokens N] [--context N] [--prefill-chunk N] [--no-prefill-half] [--fp32-kv] [--prefill-read-ahead | --no-prefill-read-ahead] [--profile-prefill] [--prefix-cache FILE] [--prefix-tokens N] [--ignore-eos] [--profile-decode] [--dump-generated-ids] [--expert-cache-mb N]\n"
                              "  Prompt defaults: 1024-token Prefill chunks, compensated FP16 GEMM, and 4-bit paged KV above 2048; context cap 131072 (32768 with --fp32-kv).\n"
-                             "  Prompt pack: 2.25 bpw routed experts if installed, otherwise original affine. --pack DIR overrides it. Fixture modes default to original affine.\n"
+                             "  Prompt pack: 3.25 bpw routed experts if installed, otherwise original affine. --pack DIR overrides it. Fixture modes default to original affine.\n"
                              "  --repl: stdin/stdout JSON lines (prompt string or token array); reuse weights and expert cache across independent prompts.\n"
-                             "  Expert I/O experiments: --expert-io-workers N (2..8), --split-expert-io.\n"
+                             "  Expert I/O: compact packs use 8 workers and split events for ordinary inference; affine and fixtures use 4 workers and one event.\n"
+                             "    --expert-io-workers N (2..8), --split-expert-io, --no-split-expert-io override these defaults.\n"
                              "  --prefill-seed-direct: read selected experts into final cache slots; seed chunk uses sparse reads.\n"
                              "  Expert cache: [--prefill-seed | --prefill-seed-per-layer N | --no-prefill-seed] [--prefix-warm-per-layer N] [--no-prefix-expert-hints]\n"
                              "  Experimental: --expert-cache-policy layered|global. Benchmark: --forced-decode-ids FILE; --preload-experts (full compact layered cache).\n"
@@ -1409,7 +1477,11 @@ int main(int argc,const char** argv) {
             else check(false,"unknown option "+arg);
         }
         if(pack.empty())
-            pack=(golden.empty() && qsaFixture.empty() && !kvTest && fs::is_regular_file(compactPack/"layout.json"))?compactPack:affinePack;
+            pack=(golden.empty() && qsaFixture.empty() && !kvTest && fs::is_regular_file(qualityPack/"layout.json"))?qualityPack:affinePack;
+        auto configureExpertIO=[&](Runner& runner,bool compactDefaults) {
+            bool useSplit=compactDefaults && runner.expertStride()!=STRIDE && cacheMB<=6500 && !globalCache;
+            runner.setExpertIO(ioWorkers?ioWorkers:useSplit?8:4,splitIO.value_or(useSplit));
+        };
         if(!kvExplicit && (!golden.empty() || !qsaFixture.empty())) q4KV=false;
         if(!ctx) ctx=(q4KV || kvTest)?MaxContext:ExactContext;
         if(cacheMB>6500) {
@@ -1421,12 +1493,13 @@ int main(int argc,const char** argv) {
         }
         check(q4KV || kvTest || ctx<=ExactContext,"--fp32-kv limits --context to 32768");
         bool input=!prompt.empty() || !idsPath.empty();
-        check(!repl || (!input && mtpDir.empty() && prefixPath.empty() && golden.empty() && qsaFixture.empty() &&
+        check(!repl || (!input && prefixPath.empty() && golden.empty() && qsaFixture.empty() &&
                         forcedPath.empty() && !kvTest && !verifyFourTest && !preloadExperts && !prefillSeed && !dumpIDs && !dumpGenerated &&
                         !profile && !prefillProfile && trace.empty() && tokens>0 && cacheMB<=6500),
-              "--repl supports independent greedy requests without MTP, snapshots, profiling or large caches");
+              "--repl supports independent greedy requests without snapshots, profiling or large caches");
         check(prompt.empty() || idsPath.empty(),"use --prompt or --prompt-ids, not both");
-        check((mtpDir.empty() && prefixPath.empty()) || (input && golden.empty() && qsaFixture.empty() && !verifyFourTest && !kvTest),"--mtp and --prefix-cache are only for prompt mode");
+        check((mtpDir.empty() && prefixPath.empty()) || ((input || repl) && golden.empty() && qsaFixture.empty() && !verifyFourTest && !kvTest),
+              "--mtp and --prefix-cache require prompt mode; REPL only supports --mtp");
         check(!(prefixLimit || warmPerLayer) || !prefixPath.empty(),"prefix options require --prefix-cache");
         check(!globalCache || (!prefillSeed && !warmPerLayer && cacheMB),"global cache is experimental and excludes seeding and prewarming");
         check(!preloadExperts || (input && !globalCache && cacheMB && !prefillSeed && !warmPerLayer && mtpDir.empty() && !kvTest && !verifyFourTest && golden.empty() && qsaFixture.empty()),
@@ -1468,7 +1541,7 @@ int main(int argc,const char** argv) {
                 Runner batch(pack,kernels,ctx);
                 batch.enableExpertCache(cacheMB,globalCache);
                 batch.setMultiExpertVerify(multiExpertVerify);
-                batch.setExpertIO(ioWorkers,splitIO);
+                configureExpertIO(batch,false);
                 batch.prefill(promptIDs,{},false,false);
                 auto begin=Clock::now(); auto got=batch.verifyTokens(candidates,true); batch.acceptVerify(candidates,k);
                 double batchWall=elapsed(begin);
@@ -1506,9 +1579,12 @@ int main(int argc,const char** argv) {
         if(repl) {
             Tokenizer bpe(tok); Runner runner(pack,kernels,ctx);
             runner.enableExpertCache(cacheMB,globalCache);
-            runner.setExpertIO(ioWorkers,splitIO);
+            runner.setMultiExpertVerify(multiExpertVerify);
+            configureExpertIO(runner,true);
             runner.setPrefillReadPolicy(prefillReadPolicy); runner.setPromptHalf(halfDense,halfExperts); runner.setQ4KV(q4KV);
-            runRepl(runner,bpe,tokens,ctx,prefillChunk,ignoreEOS);
+            U width=(!mtpDir.empty() && tokens>draftCount)?1+draftCount:0;
+            if(width) runner.enableMtp(mtpDir);
+            runRepl(runner,bpe,tokens,ctx,prefillChunk,ignoreEOS,width);
             return 0;
         }
         check(input,"pass --prompt, --prompt-ids, --repl or --golden; see --help");
@@ -1523,7 +1599,7 @@ int main(int argc,const char** argv) {
         runner.setSeedPerLayer(prefillSeed);
         runner.setDirectSeed(seedDirect);
         runner.setMultiExpertVerify(multiExpertVerify);
-        runner.setExpertIO(ioWorkers,splitIO);
+        configureExpertIO(runner,true);
         const U width=1+draftCount;
         bool mtpActive=!mtpDir.empty() && tokens>=width;
         U cut=prefixPath.empty()?0:U(std::min<size_t>(prefixLimit?prefixLimit:MaxContext,ids.size())/BS*BS);
@@ -1562,11 +1638,7 @@ int main(int argc,const char** argv) {
             logits=runner.prefill(std::span<const int32_t>(ids.data()+i,n),{},false,i+n==ids.size(),save,
                                   i==seedAt,i==atCut && persistHints && !globalCache);
             if(draftEnabled) {
-                V hidden=runner.captureTrunk(); auto tm=Clock::now();
-                for(U t=0;t<n;++t) {
-                    if(!prior.empty()) runner.draftStep(prior,ids[i+t],false);
-                    prior.assign(hidden.begin()+t*R,hidden.begin()+(t+1)*R);
-                }
+                auto tm=Clock::now(); primeDraft(runner,{ids.data()+i,n},prior);
                 primeSeconds+=elapsed(tm);
             }
             if(save) {
@@ -1609,49 +1681,28 @@ int main(int argc,const char** argv) {
             std::cerr<<'\n';
         };
         if(mtpActive) {
-            auto argmax=[](std::span<const float> v) { return int32_t(std::max_element(v.begin(),v.end())-v.begin()); };
-            auto eos=[&](int32_t id){return !ignoreEOS && (id==EOS || id==248046);};
             U produced=0,batches=0,accepted=0,guessed=0,singleSteps=0; std::array<U,4> hist{};
             double draftWall=0,verifyWall=0,resyncWall=0,preadWall=0,gpuWall=0;
             auto decodeStart=Clock::now();
             uint64_t saved=runner.expertBytes,verifyBytes=0,verifyHits=0;
             while(produced<tokens) {
-                int32_t first=argmax(logits);
-                if(eos(first)) break;
+                int32_t first=greedyID(logits);
+                if(stopsAt(first,ignoreEOS)) break;
                 if(tokens-produced<width || !runner.canSpeculate(width)) {
                     emit(first); std::cout<<std::flush; ++produced;
                     if(produced<tokens) { runner.finishPrefixWarm(); logits=runner.decode({&first,1}); ++singleSteps; }
                     continue;
                 }
                 emit(first); std::cout<<std::flush;
-                std::array<int32_t,4> proposal{first};
-                std::span<int32_t> candidates(proposal.data(),width);
-                auto begin=Clock::now(); V h=prior; size_t prefix=runner.draftLength();
-                for(U j=0;j<draftCount;++j) {
-                    auto [next,draft]=runner.draftStep(h,candidates[j],true);
-                    candidates[j+1]=argmax(draft); h=std::move(next);
-                }
-                double drafted=elapsed(begin); draftWall+=drafted;
-                runner.finishPrefixWarm();
-                auto before=runner.gpuTiming(); uint64_t bytes=runner.expertBytes,hits=runner.expertHits;
-                auto verifyStart=Clock::now(); auto verified=runner.verifyTokens(candidates,profile);
-                const double computed=elapsed(verifyStart);
-                U k=1;
-                while(k<width && !eos(candidates[k]) && argmax(std::span<const float>(verified.data()+(k-1)*VOCAB,VOCAB))==candidates[k]) ++k;
-                runner.acceptVerify(candidates,k); double checked=elapsed(verifyStart); verifyWall+=checked;
-                auto timing=runner.gpuTiming()-before;
-                bytes=runner.expertBytes-bytes; hits=runner.expertHits-hits;
+                auto result=speculate(runner,logits,prior,width,ignoreEOS,profile);
+                U k=result.accepted;
+                auto bytes=result.bytes,hits=result.hits;
+                auto timing=result.timing;
+                double checked=result.verify,drafted=result.draft;
+                draftWall+=drafted; verifyWall+=checked; resyncWall+=result.resync;
                 verifyBytes+=bytes; verifyHits+=hits; preadWall+=runner.lastPread; gpuWall+=timing.device;
-                auto warm=Clock::now(); V hidden=runner.captureTrunk();
-                // Draft KV rows after the first use draft HC residuals. Replace
-                // them with accepted target residuals, never rejected hidden rows.
-                runner.trimDraft(prefix+1);
-                for(U j=1;j<k;++j) runner.draftStep({hidden.data()+(j-1)*R,R},candidates[j],false);
-                prior.assign(hidden.begin()+(k-1)*R,hidden.begin()+k*R);
-                resyncWall+=elapsed(warm);
-                logits.assign(verified.begin()+(k-1)*VOCAB,verified.begin()+k*VOCAB);
                 ++batches; accepted+=k-1; guessed+=draftCount; ++hist[k-1];
-                for(U j=1;j<k;++j) emit(candidates[j]);
+                for(U j=1;j<k;++j) emit(result.ids[j]);
                 std::cout<<std::flush; produced+=k;
                 if(profile) std::cerr<<"mtp_batch="<<batches<<" pos="<<ids.size()+produced-k<<" k="<<k<<" width="<<width<<" verify_ms="<<1000*checked
                     <<" draft_ms="<<1000*drafted<<" gpu_ms="<<1000*timing.device
@@ -1660,7 +1711,7 @@ int main(int argc,const char** argv) {
                     <<" sync_bubble_ms="<<1000*runner.lastSyncExclusive
                     <<" io_gpu_overlap_ms="<<1000*runner.lastIOOverlap
                     <<" wait_calls="<<timing.waits
-                     <<" accept_commit_ms="<<1000*(checked-computed)<<" miss_experts="<<bytes/runner.expertStride()<<" pread_bytes="<<bytes
+                     <<" accept_commit_ms="<<1000*result.commit<<" miss_experts="<<bytes/runner.expertStride()<<" pread_bytes="<<bytes
                      <<" cached_experts="<<hits<<" route_union="<<hits+bytes/runner.expertStride()<<'\n';
             }
             double sec=elapsed(decodeStart);

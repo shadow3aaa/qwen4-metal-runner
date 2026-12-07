@@ -9,7 +9,7 @@ sh tools/build_qwen4.sh
 build/qwen4-runner --prompt '用中文写一段不少于一百字的短文，介绍月球的特点。只输出正文。' --tokens 32
 ```
 
-The tokenizer reads `models/Qwen4-35B-A3B-MLX-4bit/tokenizer.json`. Normal inference uses `packed/qwen4-35b-a3b-sym-q2/` if installed, otherwise `packed/qwen4-35b-a3b-mlx-4bit/`. `--pack DIR` overrides this choice. `--context` caps prompt plus generation (default and maximum: 131,072 tokens). KV storage grows on demand. It stays FP32 through 2,048 tokens and uses 4-bit pages beyond that. `--fp32-kv` keeps KV in FP32 and limits the context to 32,768 tokens.
+The tokenizer reads `models/Qwen4-35B-A3B-MLX-4bit/tokenizer.json`. Normal inference uses `packed/qwen4-35b-a3b-sym-q3/` if installed, otherwise `packed/qwen4-35b-a3b-mlx-4bit/`. `--pack DIR` overrides this choice. `--context` caps prompt plus generation (default and maximum: 131,072 tokens). KV storage grows on demand. It stays FP32 through 2,048 tokens and uses 4-bit pages beyond that. `--fp32-kv` keeps KV in FP32 and limits the context to 32,768 tokens.
 
 ## Decode scheduling
 
@@ -29,17 +29,17 @@ Layered caching remains the default; copying and warm reads are opt-in. On one 2
 
 ## Experimental compact routed experts
 
-2.25 bits per weight is the speed default when that pack is installed. To generate it, build the latest Metal library and requantize your existing pack locally (NumPy is only required by the offline packer):
+3.25 bits per weight is the quality default when that pack is installed. To generate it, build the latest Metal library and requantize your existing pack locally (NumPy is only required by the offline packer):
 
 ```sh
 .venv-golden/bin/python tools/pack_qwen4.py \
   --requantize-from-pack packed/qwen4-35b-a3b-mlx-4bit \
-  --expert-bits 2 --output packed/qwen4-35b-a3b-sym-q2
+  --expert-bits 3 --output packed/qwen4-35b-a3b-sym-q3
 sh tools/build_qwen4.sh
 build/qwen4-runner --prompt 'Explain tides.' --tokens 32
 ```
 
-Only routed gate, up and down projections are requantized. Each group of 64 stores one BF16 scale and a symmetric mid-rise code with no stored bias. `resident.bin` and `engram.bin` are shared on the same filesystem by hard link; treat them as immutable. Expert slots are 1,277,952 bytes (3.25 bpw) or 884,736 bytes (2.25 bpw), versus 1,900,544 bytes in the original pack. Both compact formats are lossy. Use `--pack packed/qwen4-35b-a3b-mlx-4bit` for original expert weights. Add `--no-prefill-half --fp32-kv` for the reference compute modes as well.
+Only routed gate, up and down projections are requantized. Each group of 64 stores one BF16 scale and a symmetric mid-rise code with no stored bias. `resident.bin` and `engram.bin` are shared on the same filesystem by hard link; treat them as immutable. Expert slots are 1,277,952 bytes (3.25 bpw) or 884,736 bytes (2.25 bpw), versus 1,900,544 bytes in the original pack. Both compact formats are lossy. To select the speed tier explicitly, generate with `--expert-bits 2 --output packed/qwen4-35b-a3b-sym-q2` and run with `--pack packed/qwen4-35b-a3b-sym-q2`. Use `--pack packed/qwen4-35b-a3b-mlx-4bit` for original expert weights. Add `--no-prefill-half --fp32-kv` for the reference compute modes as well.
 
 Large-cache measurements are opt-in (`--expert-cache-mb 9000` or `9500`, `--context 4096` or less, without MTP, seeding or prewarm). Above 6,500 MB the runner requires a system `iogpu.wired_limit_mb` of at least 14,336, and stops if macOS reports memory pressure. This does not guarantee safe or faster execution. `--preload-experts` is a cold-start experiment for a layered compact cache that fits all experts. It reads them **before** the first generated token, and does not imply zero system page faults or zero swap.
 
@@ -73,9 +73,9 @@ Snapshots include model state, optional MTP state, and, when there is a grouped 
 
 - **Compact MTP:** use `--mtp packed/qwen4-mtp-q4-affine --mtp-draft 2` (or `3`). Compact verification shares routed gate/up and down weights across the token columns. `--serial-expert-verify` selects the old per-token expert projection path for A/B.
 - **Resident pack:** run `.venv-golden/bin/python tools/pack_qwen4_resident.py packed/qwen4-35b-a3b-sym-q2 packed/qwen4-35b-a3b-sym-q2-resident4` and select the result with `--pack`. This splits the byte-exact embedding into a row-wise `pread` file and requantizes the LM head to affine Q4. Use `--head-bits 8` to keep the original head.
-- **Persistent cache:** `--repl` accepts one JSON prompt string or token-ID array per line and returns one JSON response with hits, read bytes and timing. It retains the expert cache across independent greedy requests but resets sequence state; this is not a chat-history store or a network server.
+- **Persistent cache:** `--repl` accepts one JSON prompt string or token-ID array per line and returns one JSON response with hits, read bytes and timing. It retains the expert cache across independent greedy requests but resets target and optional MTP draft state; this is not a chat-history store or a network server. See [REPL MTP usage](QWEN4_MTP.md).
 - **Direct seeding:** `--prefill-seed-direct` reads the last eligible grouped chunk's selected experts directly into free layered-cache slots and uses those bytes for Prefill. It neither copies weights nor evicts residents. This switches that chunk from full-layer read-ahead to sparse reads, so TTFT can regress even with fewer bytes. Cap it with `--prefill-seed-per-layer N` after the direct flag.
-- **Expert I/O:** `--expert-io-workers 8` changes the read pool limit; `--split-expert-io` can start the first half's GPU kernels before the remaining reads complete. It uses two independent events and still uses one host route wait per layer. Defaults remain four workers and one event.
+- **Expert I/O:** compact packs default to eight workers and split events for ordinary inference (layered cache up to 6,500 MB). The first half's GPU kernels can start before the remaining reads complete, without adding host waits. Original affine packs and fixtures keep four workers and one event. Pass `--expert-io-workers 4 --no-split-expert-io` for the old scheduler.
 
 On the M4 16 GB test host (5,500 MB cache):
 
@@ -88,6 +88,41 @@ On the M4 16 GB test host (5,500 MB cache):
 | Split I/O with eight workers, two forced 96-step replays | 12.22 → 14.53 and 10.30 → 10.92 tok/s, with unchanged logits and read bytes. |
 
 See `tools/test_qwen4_decode_next.py` and `tools/test_qwen4_direct_seed.py` for the comparisons. The results are from independent trials and should not be added together.
+
+### Cold CLI: three-run medians
+
+Each replay used a fresh process, 5,500 MB cache and the same 96 forced decode steps for a given prompt. Times are from the M4 16 GB test host.
+
+| Pack | I/O mode | Code Decode | JSON Decode | Code / JSON process wall |
+| --- | --- | ---: | ---: | ---: |
+| 3.25 bpw | 4 workers, one event | 9.32 tok/s | 7.57 tok/s | 16.94 / 19.63 s |
+| 3.25 bpw | 8 workers, split | 9.58 tok/s | 7.93 tok/s | 16.60 / 18.91 s |
+| 2.25 bpw | 4 workers, one event | 12.09 tok/s | 10.20 tok/s | 12.94 / 14.72 s |
+| 2.25 bpw | 8 workers, split | 13.78 tok/s | 11.51 tok/s | 11.89 / 13.65 s |
+
+Within each pack, I/O changes preserved all logits, per-step expert reads and 41 host waits. Median p95 step time improved on both prompts for both packs; peak process footprint changed by less than 1 MB. Run `tools/bench_qwen4_defaults.py` with the same prompt and forced-ID arrays to compare locally.
+
+In separate free-generation checks with split I/O, 3.25 bpw passed strict JSON, Chinese notice formatting and 5.8K-token exact retrieval (3/3); 2.25 bpw passed notice formatting only (1/3). The JSON check failed on the amount, not the syntax. The long prompt returned the requested key but added formatting and an unrelated note.
+
+```sh
+python3 tools/bench_qwen4_defaults.py cold build/qwen4-runner build/qwen4.metallib PROMPT_DIR FORCED_DIR build/cold-ab
+python3 tools/bench_qwen4_defaults.py repl build/qwen4-runner build/qwen4.metallib PROMPT_DIR FORCED_DIR build/repl-ab
+```
+
+`PROMPT_DIR` contains `code_merge.json` and `json_receipt.json` token arrays; for the cold test, `FORCED_DIR` contains corresponding `*-forced.json` arrays of 96 token IDs. The REPL test uses greedy generation for 96 Decode steps after the initial prediction. It reports the first request separately from a different prompt and then a repeat. REPL `ttft_s` measures internal first-token readiness; JSON lines are sent after the request finishes.
+
+### Persistent REPL: three-run medians
+
+All runs used eight workers and split I/O. Each fresh process handled code → JSON → the same JSON prompt again; target and draft state reset between prompts. MTP used the Q4 draft pack and two guesses, and preserved greedy IDs on these runs.
+
+| Pack | MTP | Changed prompt Decode / wall | Same prompt Decode / wall |
+| --- | --- | ---: | ---: |
+| 3.25 bpw | Off | 9.42 tok/s / 16.06 s | 10.77 tok/s / 14.70 s |
+| 3.25 bpw | Q4, two guesses | 9.63 tok/s / 16.02 s | 10.36 tok/s / 15.31 s |
+| 2.25 bpw | Off | 16.29 tok/s / 10.24 s | 19.57 tok/s / 9.11 s |
+| 2.25 bpw | Q4, two guesses | 16.40 tok/s / 10.26 s | 19.16 tok/s / 9.34 s |
+
+The quality REPL default is 3.25 bpw with split I/O and no MTP. For speed, explicitly choose the 2.25 bpw pack; leave MTP off unless it helps your workload. MTP improved the first request in this sequence but did not consistently improve the warm ones, and added about 224 MB of peak footprint. Q4 LM head, direct seeding and whole-cache preloading remain opt-in.
 
 ## MLX alignment
 

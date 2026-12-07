@@ -19,6 +19,15 @@ Each verification batch contains one target-selected token and one to three draf
 
 All three batch widths use the target's ordinary decode scheduler, including after the QSA sparse threshold. When too few generated tokens remain for a batch, the same scheduler runs one token at a time.
 
+MTP can also be explicitly enabled in the JSON-lines REPL:
+
+```sh
+printf '%s\n' '"What causes ocean tides?"' '"Why are some tides higher than others?"' |
+  build/qwen4-runner --repl --mtp packed/qwen4-mtp-q4-affine --mtp-draft 2 --tokens 97
+```
+
+The REPL reuses weights and expert-cache entries across requests, not KV or conversation history. Each request primes new draft KV; `draft_prime_s` and `total_s` in its JSON response include the startup cost that Decode-only TPS omits.
+
 ```sh
 build/qwen4-runner --golden tests/golden/qwen4-mlx-short --test-verify-four --mtp-draft 1
 sh tools/test_qwen4_mtp.sh
