@@ -1,0 +1,23 @@
+# Model files, packed weights, generated traces and local experiments
+/models/
+/packed/
+/build/
+/experiment/
+/tests/golden/
+*.safetensors
+*.gguf
+*.bin
+*.npy
+*.npz
+*.pfx
+*.log
+
+# Toolchains and local environments
+/.cache/
+/.venv*/
+__pycache__/
+*.py[cod]
+*.air
+*.metallib
+*.dSYM/
+.DS_Store
